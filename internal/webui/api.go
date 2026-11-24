@@ -142,7 +142,7 @@ func (s *Server) handleSetupStatus(w http.ResponseWriter, _ *http.Request) {
 	activeProv := ""
 	activeModel := ""
 	pinnedKey := ""
-	if run != nil {
+	if run != nil && hasGlobalKeys {
 		activeProv = run.ProviderName()
 		activeModel = run.ModelName()
 		pinnedKey = run.PinnedKeyID()

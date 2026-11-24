@@ -14,8 +14,8 @@
   let manualStep = $state<number | null>(null);
   let apiKeyInputEl = $state<HTMLInputElement | null>(null);
 
-  // Stage 1 key form
-  let provider = $state('deepseek');
+  // Stage 1 key form (empty by default until user picks a provider or has a saved key)
+  let provider = $state('');
   let apiKey = $state('');
   let baseUrl = $state('');
   let model = $state('');
@@ -67,7 +67,7 @@
   // Auto-detect current onboarding step (1..4) unless user clicked a step pill
   const autoStep = $derived.by(() => {
     if (!hasSavedKey) {
-      if (!apiKey.trim() && provider !== 'ollama') return 1;
+      if (!provider || (!apiKey.trim() && provider !== 'ollama')) return 1;
       return 2;
     }
     if (!isProjectReady) return 3;
@@ -82,8 +82,13 @@
       const res = await apiFetch<SetupStatusResponse>('/api/v1/setup/status');
       status = res;
       app.setupStatus = res;
-      if (res.active_provider) provider = res.active_provider;
-      if (res.active_model && !model) model = res.active_model;
+      if (res.has_global_keys && res.active_provider) {
+        provider = res.active_provider;
+        if (res.active_model && !model) model = res.active_model;
+      } else if (!res.has_global_keys && (res.keys?.length ?? 0) === 0) {
+        provider = '';
+        model = '';
+      }
       if (res.keys && res.keys.length > 1) showAllPool = true;
     } catch (ex) {
       formErr = ex instanceof Error ? ex.message : 'Failed to load setup status';
@@ -180,9 +185,34 @@
         method: 'PUT',
         body: JSON.stringify({ provider: k.provider, entries: sameProv }),
       });
-      await loadStatus();
+      await Promise.all([loadStatus(), app.refreshAll()]);
     } catch (ex) {
       formErr = ex instanceof Error ? ex.message : 'Failed to toggle key';
+    }
+  }
+
+  async function removeKey(k: MaskedKeyView) {
+    const remaining = keys
+      .filter((x) => x.provider === k.provider && x.id !== k.id)
+      .map((x) => ({
+        id: x.id,
+        label: x.label,
+        api_key: x.masked_key || '',
+        base_url: x.base_url,
+        model: x.model,
+        priority: x.priority,
+        enabled: x.enabled,
+      }));
+    try {
+      await apiFetch('/api/v1/keys', {
+        method: 'PUT',
+        body: JSON.stringify({ provider: k.provider, entries: remaining }),
+      });
+      manualStep = null;
+      await Promise.all([loadStatus(), app.refreshAll()]);
+      formMsg = `Removed key ${k.id} (${k.provider})`;
+    } catch (ex) {
+      formErr = ex instanceof Error ? ex.message : 'Failed to remove key';
     }
   }
 
@@ -422,11 +452,16 @@
             <span class="mono muted">{only.id}</span>
             {#if only.pinned}<span class="pill pill-main">Pinned</span>{/if}
           </div>
-          {#if only.health}
-            <span class="pill num" class:pill-rw={only.health.healthy} class:pill-danger={!only.health.healthy}>
-              {only.health.healthy ? 'Healthy' : 'Unhealthy'} • {only.health.latency_ms}ms
-            </span>
-          {/if}
+          <div class="stage-acts">
+            {#if only.health}
+              <span class="pill num" class:pill-rw={only.health.healthy} class:pill-danger={!only.health.healthy}>
+                {only.health.healthy ? 'Healthy' : 'Unhealthy'} • {only.health.latency_ms}ms
+              </span>
+            {/if}
+            <button type="button" class="btn btn-sm btn-danger" onclick={() => removeKey(only)}>
+              Remove Key
+            </button>
+          </div>
         </div>
       {:else if keys.length > 0 && showAllPool}
         <div class="tbl-wrap">
@@ -460,9 +495,14 @@
                   </td>
                   <td class="num">{k.health ? `${k.health.latency_ms} ms` : '—'}</td>
                   <td>
-                    <button class="btn btn-sm" onclick={() => toggleKeyEnabled(k)}>
-                      {k.enabled ? 'Enabled' : 'Disabled'}
-                    </button>
+                    <div class="stage-acts">
+                      <button class="btn btn-sm" onclick={() => toggleKeyEnabled(k)}>
+                        {k.enabled ? 'Enabled' : 'Disabled'}
+                      </button>
+                      <button class="btn btn-sm btn-danger" onclick={() => removeKey(k)}>
+                        Remove
+                      </button>
+                    </div>
                   </td>
                 </tr>
               {/each}
@@ -476,14 +516,15 @@
           <label class="field">
             <span>1. Pilih Provider AI</span>
             <select class="select" value={provider} onchange={(e) => onProviderChange((e.currentTarget as HTMLSelectElement).value)}>
+              <option value="">-- Pilih Provider AI --</option>
               {#each presets as p (p.name)}
                 <option value={p.name}>{p.name}</option>
               {/each}
             </select>
           </label>
           <label class="field">
-            <span>2. Pilih Model (otomatis terisi default)</span>
-            <input class="input mono" list="preset-models" bind:value={model} placeholder={selectedPreset?.default_model || 'model'} />
+            <span>2. Pilih Model (otomatis terisi setelah pilih provider)</span>
+            <input class="input mono" list="preset-models" bind:value={model} disabled={!provider} placeholder={selectedPreset?.default_model || '-- pilih provider dulu --'} />
             <datalist id="preset-models">
               {#each selectedPreset?.models ?? [] as m (m.Label)}
                 <option value={m.Label}>{m.Detail}</option>
@@ -498,27 +539,28 @@
             <input
               bind:this={apiKeyInputEl}
               class="input mono"
-              class:input-highlight={activeStep === 1 && provider !== 'ollama'}
+              class:input-highlight={activeStep === 1 && !!provider && provider !== 'ollama'}
               type="password"
               bind:value={apiKey}
-              placeholder={provider === 'ollama' ? 'kosongkan jika lokal' : 'sk-...'}
+              disabled={!provider}
+              placeholder={!provider ? '-- pilih provider dulu --' : provider === 'ollama' ? 'kosongkan jika lokal' : 'sk-...'}
               autocomplete="off"
             />
           </label>
           <label class="field">
             <span>Base URL override (opsional — biarkan kosong untuk default)</span>
-            <input class="input mono" type="text" bind:value={baseUrl} placeholder={selectedPreset?.base_url || 'https://...'} />
+            <input class="input mono" type="text" bind:value={baseUrl} disabled={!provider} placeholder={selectedPreset?.base_url || 'https://...'} />
           </label>
         </div>
 
         <div class="frow2">
           <label class="field">
             <span>Label (opsional, misal: primary / backup)</span>
-            <input class="input" type="text" bind:value={label} placeholder="primary / backup" />
+            <input class="input" type="text" bind:value={label} disabled={!provider} placeholder="primary / backup" />
           </label>
           <label class="field">
             <span>Priority (1 = utama, 2+ = cadangan failover)</span>
-            <input class="input num" type="number" min="1" max="100" bind:value={priority} />
+            <input class="input num" type="number" min="1" max="100" bind:value={priority} disabled={!provider} />
           </label>
         </div>
 
@@ -526,14 +568,14 @@
         {#if formMsg}<div class="ok-box">{formMsg}</div>{/if}
 
         <div class="form-btns">
-          <button type="button" class="btn" disabled={probing || (!apiKey.trim() && provider !== 'ollama')} onclick={() => probeSingleOrAll(true)}>
+          <button type="button" class="btn" disabled={probing || !provider || (!apiKey.trim() && provider !== 'ollama')} onclick={() => probeSingleOrAll(true)}>
             {probing ? 'Probing…' : 'Test 0-Token Probe'}
           </button>
           <button
             type="submit"
             class="btn btn-primary"
             class:cta-pulse={activeStep === 2}
-            disabled={saving || (!apiKey.trim() && provider !== 'ollama')}
+            disabled={saving || !provider || (!apiKey.trim() && provider !== 'ollama')}
           >
             {saving ? 'Saving…' : 'Save API Key'}
           </button>
