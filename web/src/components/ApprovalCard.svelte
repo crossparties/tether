@@ -28,15 +28,33 @@
 <div class="approval card">
   <div class="apr-head">
     <div class="apr-meta">
+      <span
+        class="pill"
+        class:pill-crew={(item.actor_id && item.actor_id !== 'main') || item.force_ask}
+        class:pill-main={!item.actor_id || item.actor_id === 'main'}
+      >
+        {item.actor_name || (item.force_ask ? 'Crew Worker' : 'Main Agent')}
+      </span>
       <span class="pill" class:pill-danger={item.risk === 'high'} class:pill-guarded={item.risk === 'medium'} class:pill-rw={item.risk === 'low'}>
         {(item.risk || 'guarded').toUpperCase()}
       </span>
       <code class="mono apr-tool">{item.tool}</code>
       <span class="mono apr-target">{item.path || item.command || item.label}</span>
     </div>
-    {#if item.force_ask}
-      <span class="pill pill-crew">Crew Escalation</span>
-    {/if}
+    <div class="apr-meta">
+      {#if app.pendingApprovals.length > 1}
+        <button class="btn btn-sm btn-warn num" type="button" onclick={() => app.openApprovalHub('all')}>
+          ⏸ View All Approvals ({app.pendingApprovals.length})
+        </button>
+        <button class="btn btn-sm btn-success num" type="button" disabled={busy} onclick={() => app.submitBatchApprovals('once', { all: true })}>
+          ✓ Approve All ({app.pendingApprovals.length})
+        </button>
+      {:else}
+        <button class="btn btn-sm" type="button" onclick={() => app.openApprovalHub('all')}>
+          Open Approval List
+        </button>
+      {/if}
+    </div>
   </div>
 
   {#if item.reason || item.scope_hint}

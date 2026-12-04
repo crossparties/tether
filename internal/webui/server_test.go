@@ -924,6 +924,19 @@ func TestPreviewSkillsMemoryDiffIgnoreAndAbortEdgeCases(t *testing.T) {
 		}
 	}
 
+	// Verify GET /api/v1/project and GET /api/v1/chat/approvals expose live pending_approvals
+	// so page reloads or late SSE connections never hide an active approval gate.
+	aprListResp := wc.do(http.MethodGet, "/api/v1/chat/approvals", nil, nil)
+	var aprListOut struct {
+		TurnActive       bool              `json:"turn_active"`
+		PendingApprovals []pendingApproval `json:"pending_approvals"`
+	}
+	_ = json.NewDecoder(aprListResp.Body).Decode(&aprListOut)
+	aprListResp.Body.Close()
+	if aprListResp.StatusCode != http.StatusOK || !aprListOut.TurnActive || len(aprListOut.PendingApprovals) != 1 {
+		t.Fatalf("expected GET /api/v1/chat/approvals to return 1 pending approval and turn_active=true, got status=%d %+v", aprListResp.StatusCode, aprListOut)
+	}
+
 	abResp := wc.do(http.MethodPost, "/api/v1/chat/abort", map[string]any{}, nil)
 	var abOut struct {
 		Aborted bool `json:"aborted"`
@@ -1383,5 +1396,108 @@ func TestAuditRegressionsThreadIsolationMCPClearAndAtomicSettings(t *testing.T) 
 	credRaw, _ := os.ReadFile(reg.CredentialsPath())
 	if strings.Contains(string(credRaw), "tok-abc") || strings.Contains(string(credRaw), "secret-hdr") {
 		t.Fatalf("cleared MCP secrets leaked/remained in credentials.json: %s", string(credRaw))
+	}
+}
+
+func TestImmediateFollowUpChatSendOnChatDoneNeverConflicts(t *testing.T) {
+	t.Setenv("TETHER_CONFIG_DIR", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+
+	ws := t.TempDir()
+	mockAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Stream bool `json:"stream"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fl, _ := w.(http.Flusher)
+			chunks := []string{
+				`data: {"choices":[{"delta":{"content":"quick reply"}}]}`,
+				`data: {"choices":[{"finish_reason":"stop"}]}`,
+				`data: [DONE]`,
+			}
+			for _, line := range chunks {
+				_, _ = fmt.Fprint(w, line+"\n\n")
+				if fl != nil {
+					fl.Flush()
+				}
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message":       map[string]any{"role": "assistant", "content": "quick reply"},
+				"finish_reason": "stop",
+			}},
+		})
+	}))
+	defer mockAI.Close()
+
+	eng, err := core.NewEngine(ws)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	runCfg := harness.Config{
+		Provider: "deepseek",
+		Model:    "deepseek-chat",
+		BaseURL:  mockAI.URL,
+		APIKey:   "sk-followup-test",
+		Out:      &bytes.Buffer{},
+	}
+	run := harness.NewRunner(eng, runCfg)
+	defer func() { _ = run.Close() }()
+
+	srv, err := NewServer(Config{Engine: eng, Runner: run, RunnerConfig: runCfg})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		ts.Close()
+	}()
+
+	wc := &testWebClient{
+		t:    t,
+		base: ts.URL,
+		client: &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}
+	wc.redeemBootstrap(srv.BootstrapToken())
+
+	sseResp := wc.do(http.MethodGet, "/api/v1/events", nil, nil)
+	defer sseResp.Body.Close()
+	doneCh := make(chan struct{}, 8)
+	go func() {
+		sc := bufio.NewScanner(sseResp.Body)
+		for sc.Scan() {
+			if sc.Text() == "event: chat.done" {
+				doneCh <- struct{}{}
+			}
+		}
+	}()
+
+	// Dispatch 3 sequential turns where each follow-up is sent immediately when chat.done arrives on SSE.
+	for i := range 3 {
+		resp := wc.do(http.MethodPost, "/api/v1/chat/send", map[string]any{
+			"prompt": fmt.Sprintf("turn-%d", i+1),
+		}, nil)
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("follow-up turn %d expected 202 Accepted immediately after chat.done, got %d: %s", i+1, resp.StatusCode, string(body))
+		}
+		select {
+		case <-doneCh:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for chat.done on turn %d", i+1)
+		}
 	}
 }

@@ -261,6 +261,7 @@ func (s *Server) hasForceAskGrant(m *mutation) bool {
 
 func (s *Server) mutationDecision(m *mutation) Decision {
 	dec := m.decision()
+	dec.ActorID, dec.ActorName = s.ActorIdentity()
 	if s.forcesAskWrites() {
 		if m.command == "" {
 			dec.ForceAsk = true
@@ -269,6 +270,70 @@ func (s *Server) mutationDecision(m *mutation) Decision {
 		}
 	}
 	return dec
+}
+
+// PreflightMutation evaluates whether tool + args requires interactive user approval.
+// When it does, it invokes the installed interactive asker immediately and records
+// the resulting grant (or returns the rejection message), allowing a batch of multiple
+// tool calls to submit all user approval prompts in parallel before executing sequentially.
+func (s *Server) PreflightMutation(tool string, args json.RawMessage, batchID string, batchIndex, batchTotal int) (deniedMsg string, rejected bool) {
+	mut, secErr, paramErr := s.prepareMutation(tool, args)
+	if secErr != "" || paramErr != "" || mut == nil {
+		return "", false
+	}
+	if s.IsReadOnly() || s.approvesAll() {
+		return "", false
+	}
+	dec := s.mutationDecision(mut)
+	dec.BatchID = batchID
+	dec.BatchIndex = batchIndex
+	dec.BatchTotal = batchTotal
+
+	if mut.command != "" {
+		if dec.ForceAsk {
+			if s.hasForceAskGrant(mut) {
+				return "", false
+			}
+		} else {
+			if s.engine != nil {
+				if ok, err := s.engine.HasCommandGrant(mut.command); err == nil && ok {
+					return "", false
+				}
+			}
+			if auto := s.AutoApprovePolicy(); auto != nil && auto(dec) {
+				return "", false
+			}
+		}
+	} else {
+		if dec.ForceAsk {
+			if s.hasForceAskGrant(mut) {
+				return "", false
+			}
+		} else {
+			if mut.scope != "" && s.engine != nil {
+				if ok, err := s.engine.HasApprovalGrant(mut.scope); err == nil && ok {
+					return "", false
+				}
+			}
+			if auto := s.AutoApprovePolicy(); auto != nil && mut.accessMode != mount.AccessGuarded && auto(dec) {
+				return "", false
+			}
+		}
+	}
+
+	ask := s.askPolicyWithReason()
+	if ask == nil {
+		return "", false
+	}
+	v, reason, ok := ask(dec)
+	if !ok || v == VerdictReject {
+		if strings.TrimSpace(reason) != "" {
+			return "Rejected by the user: " + strings.TrimSpace(reason) + ". Nothing was written. Do not retry the same change; ask the user what they would prefer instead.", true
+		}
+		return "Rejected by the user. Nothing was written. Do not retry the same change; ask the user what they would prefer instead.", true
+	}
+	_ = s.applyVerdict(mut, v, reason)
+	return "", false
 }
 
 // gate turns a blocked mutation into a decision. When an interactive asker is
@@ -311,10 +376,18 @@ func (m *mutation) decision() Decision {
 	if m.command != "" {
 		label = m.command
 	}
+	content := m.content
+	if content == "" && m.replace != "" {
+		content = m.replace
+	}
+	if content == "" && m.change.After != "" {
+		content = m.change.After
+	}
 	return Decision{
 		Tool:        m.tool,
 		Command:     m.command,
 		Path:        m.scope,
+		Content:     content,
 		Label:       label,
 		Preview:     m.change.Render(),
 		FullPreview: m.change.RenderFull(),
@@ -629,6 +702,7 @@ func (s *Server) AuthorizeExternalTool(namespacedName, serverName, rawToolName s
 	if len(pathCandidates) > 0 {
 		target = pathCandidates[0]
 	}
+	actorID, actorName := s.ActorIdentity()
 	dec := Decision{
 		Tool:        namespacedName,
 		Path:        target,
@@ -636,6 +710,8 @@ func (s *Server) AuthorizeExternalTool(namespacedName, serverName, rawToolName s
 		Preview:     prettyCompactArgs(args),
 		FullPreview: string(args),
 		ForceAsk:    true,
+		ActorID:     actorID,
+		ActorName:   actorName,
 	}
 	if auto := s.AutoApprovePolicy(); auto != nil && !s.forcesAskWrites() && auto(dec) {
 		return true, ""

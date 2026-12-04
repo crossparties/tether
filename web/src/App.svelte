@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
+  import ApprovalHubModal from './components/ApprovalHubModal.svelte';
   import AuthGate from './components/AuthGate.svelte';
   import CommandPalette from './components/CommandPalette.svelte';
   import ProjectPicker from './components/ProjectPicker.svelte';
@@ -13,9 +14,54 @@
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       app.commandPaletteOpen = !app.commandPaletteOpen;
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') {
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') {
       e.preventDefault();
       app.projectPickerOpen = !app.projectPickerOpen;
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'a') {
+      e.preventDefault();
+      app.approvalHubOpen = !app.approvalHubOpen;
+      return;
+    }
+    if (e.key === 'Escape' && !e.defaultPrevented) {
+      if (app.commandPaletteOpen) {
+        e.preventDefault();
+        app.commandPaletteOpen = false;
+        return;
+      }
+      if (app.approvalHubOpen) {
+        e.preventDefault();
+        app.approvalHubOpen = false;
+        return;
+      }
+      if (app.projectPickerOpen) {
+        e.preventDefault();
+        app.projectPickerOpen = false;
+        return;
+      }
+      if (app.btwOpen) {
+        e.preventDefault();
+        app.btwOpen = false;
+        return;
+      }
+      const activeEl = document.activeElement as HTMLElement | null;
+      const isEditable =
+        activeEl &&
+        (activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          activeEl.tagName === 'SELECT' ||
+          activeEl.isContentEditable);
+      if (isEditable && activeEl) {
+        activeEl.blur();
+        return;
+      }
+      if (app.activeView !== 'chat') {
+        e.preventDefault();
+        app.activeView = 'chat';
+      }
     }
   }
 
@@ -96,6 +142,9 @@
       <nav class="tb-nav">
         <button class="btn btn-sm" class:btn-primary={app.activeView === 'chat'} onclick={() => (app.activeView = 'chat')}>
           Chat
+          {#if app.pendingApprovals.length > 0}
+            <span class="pill pill-warn num">{app.pendingApprovals.length} Approval</span>
+          {/if}
         </button>
         <button class="btn btn-sm" class:btn-primary={app.activeView === 'setup'} onclick={() => (app.activeView = 'setup')}>
           Setup
@@ -109,6 +158,15 @@
       </nav>
 
       <div class="tb-right">
+        <button
+          class="btn btn-sm num"
+          class:btn-danger={app.pendingApprovals.length > 0}
+          onclick={() => app.openApprovalHub('all')}
+          title="Open Pending Approvals & Crew Control Hub (Ctrl+Shift+A)"
+        >
+          <span>{app.pendingApprovals.length > 0 ? `⏸ ${app.pendingApprovals.length} Approvals` : 'Approvals'}</span>
+        </button>
+
         <button
           class="btn btn-sm num"
           onclick={() => {
@@ -152,6 +210,7 @@
     </main>
   </div>
 
+  <ApprovalHubModal />
   <CommandPalette />
   <ProjectPicker />
 

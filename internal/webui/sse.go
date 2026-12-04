@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-const sseRingCapacity = 512
+const sseRingCapacity = 2048
 
 // SSEEvent is one numbered event stored in the multiplexed SSE ring buffer.
 type SSEEvent struct {
@@ -97,6 +97,11 @@ func (h *EventHub) Publish(event string, payload any) SSEEvent {
 		select {
 		case ch <- ev:
 		default:
+			if event == "chat.delta" || event == "crew.delta" {
+				// High-frequency token delta on a busy subscriber: skip dropping the SSE connection
+				// so terminal lifecycle events (chat.done / chat.error / approval.required) still arrive.
+				continue
+			}
 			// Drop stalled subscriber rather than stalling Runner/chat execution.
 			close(ch)
 			delete(h.subs, id)
@@ -135,7 +140,7 @@ func (h *EventHub) Subscribe() (uint64, chan SSEEvent, bool) {
 	}
 	h.nextSub++
 	id := h.nextSub
-	ch := make(chan SSEEvent, 128)
+	ch := make(chan SSEEvent, 1024)
 	h.subs[id] = ch
 	return id, ch, true
 }
@@ -201,9 +206,16 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		threadID = run.ThreadID()
 	}
 	latestID := s.hub.LatestID()
+	s.turnMu.Lock()
+	turnActive := s.activeTurnCancel != nil
+	activeTurnID := s.activeTurnID
+	s.turnMu.Unlock()
 	connPayload, _ := json.Marshal(map[string]any{
-		"thread_id":     threadID,
-		"last_event_id": latestID,
+		"thread_id":         threadID,
+		"last_event_id":     latestID,
+		"turn_active":       turnActive,
+		"active_turn_id":    activeTurnID,
+		"pending_approvals": s.listPendingApprovals(),
 	})
 	fmt.Fprintf(w, "event: connected\ndata: %s\n\n", connPayload)
 	_ = rc.Flush()

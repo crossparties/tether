@@ -52,6 +52,7 @@ var builtinSecretPatterns = []string{
 	"id_ecdsa*",
 	"id_dsa*",
 	"*.pem",
+	"*.pem.*",
 	"*.key",
 	"*.p12",
 	"*.pfx",
@@ -60,6 +61,12 @@ var builtinSecretPatterns = []string{
 	".pypirc",
 	".netrc",
 	"credentials*.json",
+	"creds*.json",
+	"*secret*.yaml",
+	"*secret*.yml",
+	"*secret*.toml",
+	"*credential*.json",
+	"*token*.json",
 	"kubeconfig",
 	".git",
 	".ssh",
@@ -108,14 +115,41 @@ func MatchesBuiltinSecret(rawPath string) (Rule, bool) {
 	return Rule{}, false
 }
 
+// IsInternalSubstrateRel reports whether rawPath targets Tether's own SQLite databases,
+// .tether/ state directory (except .tether/PLAN.md), .git/, or .ssh/ directories that
+// must never be mounted or overridden via UI.
+func IsInternalSubstrateRel(rawPath string) bool {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return false
+	}
+	slash := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(trimmed)), "./")
+	if slash == ".tether/PLAN.md" {
+		return false
+	}
+	low := strings.ToLower(slash)
+	base := filepath.Base(low)
+	if base == "session.db" || strings.HasPrefix(base, "session.db-") || strings.HasPrefix(base, "session.db.") ||
+		base == "cache.db" || strings.HasPrefix(base, "cache.db-") || strings.HasPrefix(base, "cache.db.") {
+		return true
+	}
+	for _, seg := range strings.Split(low, "/") {
+		if seg == ".git" || seg == ".tether" || seg == ".ssh" {
+			return true
+		}
+	}
+	return false
+}
+
 // GlobMayMatchSensitive reports whether an unquoted shell glob pattern overlaps
 // with built-in secret targets or matches any ignored path under workspace rules.
 func GlobMayMatchSensitive(globToken string, userRules []Rule) bool {
 	probeTargets := []string{
 		".env", ".env1", ".env.local", ".env.production",
 		"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
-		"key.pem", "server.key", "cert.p12", "cert.pfx", "vault.kdbx",
+		"key.pem", "key.pem.bak", "server.key", "cert.p12", "cert.pfx", "vault.kdbx",
 		".npmrc", ".pypirc", ".netrc", "credentials.json", "credentials-prod.json",
+		"creds.json", "creds-dev.json", "secrets.yaml", "app.secret.yml", "secrets.toml", "token.json",
 		"kubeconfig", ".git", ".git/config", ".ssh", ".ssh/id_rsa",
 		".tether", ".tether/session.db", ".tether/cache.db",
 		"session.db", "session.db-wal", "cache.db", "cache.db-wal",

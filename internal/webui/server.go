@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -54,6 +55,12 @@ type pendingApproval struct {
 	Risk        string `json:"risk,omitempty"`
 	Reason      string `json:"reason,omitempty"`
 	ForceAsk    bool   `json:"force_ask,omitempty"`
+	ActorID     string `json:"actor_id,omitempty"`
+	ActorName   string `json:"actor_name,omitempty"`
+	BatchID     string `json:"batch_id,omitempty"`
+	BatchIndex  int    `json:"batch_index,omitempty"`
+	BatchTotal  int    `json:"batch_total,omitempty"`
+	CreatedAt   string `json:"created_at,omitempty"`
 	replyCh     chan approvalReply
 }
 
@@ -79,6 +86,7 @@ type Server struct {
 	boundPort      int
 
 	turnMu           sync.Mutex
+	activeTurnCtx    context.Context
 	activeTurnCancel context.CancelFunc
 	activeTurnID     string
 	activeTurnDone   chan struct{}
@@ -293,6 +301,15 @@ func (s *Server) webAskPolicy(d mcp.Decision) (mcp.Verdict, string, bool) {
 	}
 
 	risk, riskReason := safety.ClassifyRisk(d.Tool, target)
+	if d.Content != "" && (d.Tool == "write_file" || d.Tool == "edit_file") {
+		ws := "."
+		if eng, _ := s.activeState(); eng != nil && eng.Workspace != "" {
+			ws = eng.Workspace
+		}
+		if ok, specificReason := safety.IsRoutineWorkspaceEdit(d.Tool, target, d.Content, ws); !ok && strings.TrimSpace(specificReason) != "" {
+			riskReason = specificReason
+		}
+	}
 
 	var scopeHint string
 	if d.Command != "" {
@@ -305,6 +322,35 @@ func (s *Server) webAskPolicy(d mcp.Decision) (mcp.Verdict, string, bool) {
 			dir = filepath.ToSlash(d.Path)
 		}
 		scopeHint = fmt.Sprintf("changes under %q", dir)
+	}
+
+	actorID := strings.TrimSpace(d.ActorID)
+	if actorID == "" {
+		actorID = "main"
+	}
+	actorName := strings.TrimSpace(d.ActorName)
+	if actorName == "" {
+		if actorID == "main" {
+			actorName = "Main Agent"
+		} else {
+			actorName = actorID
+		}
+	}
+
+	s.turnMu.Lock()
+	turnCtx := s.activeTurnCtx
+	var turnDone <-chan struct{}
+	if s.activeTurnDone != nil {
+		turnDone = s.activeTurnDone
+	}
+	s.turnMu.Unlock()
+
+	if turnCtx != nil && turnCtx.Err() != nil {
+		return mcp.VerdictReject, "turn aborted", false
+	}
+	var turnCtxDone <-chan struct{}
+	if turnCtx != nil {
+		turnCtxDone = turnCtx.Done()
 	}
 
 	s.approvalMu.Lock()
@@ -322,6 +368,12 @@ func (s *Server) webAskPolicy(d mcp.Decision) (mcp.Verdict, string, bool) {
 		Risk:        string(risk),
 		Reason:      riskReason,
 		ForceAsk:    d.ForceAsk,
+		ActorID:     actorID,
+		ActorName:   actorName,
+		BatchID:     d.BatchID,
+		BatchIndex:  d.BatchIndex,
+		BatchTotal:  d.BatchTotal,
+		CreatedAt:   time.Now().UTC().Format(time.RFC3339),
 		replyCh:     make(chan approvalReply, 1),
 	}
 	s.pendingApprovals[id] = req
@@ -335,14 +387,37 @@ func (s *Server) webAskPolicy(d mcp.Decision) (mcp.Verdict, string, bool) {
 
 	s.hub.Publish("approval.required", req)
 
+	timer := time.NewTimer(15 * time.Minute)
+	defer timer.Stop()
+
 	select {
 	case rep := <-req.replyCh:
 		return rep.verdict, rep.reason, rep.ok
+	case <-turnCtxDone:
+		return mcp.VerdictReject, "turn aborted", false
+	case <-turnDone:
+		return mcp.VerdictReject, "turn aborted", false
 	case <-s.shutdownCh:
 		return mcp.VerdictReject, "server shutting down", false
-	case <-time.After(15 * time.Minute):
+	case <-timer.C:
 		return mcp.VerdictReject, "approval timed out", false
 	}
+}
+
+func (s *Server) listPendingApprovals() []*pendingApproval {
+	s.approvalMu.Lock()
+	defer s.approvalMu.Unlock()
+	if len(s.pendingApprovals) == 0 {
+		return []*pendingApproval{}
+	}
+	out := make([]*pendingApproval, 0, len(s.pendingApprovals))
+	for _, req := range s.pendingApprovals {
+		out = append(out, req)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
+	return out
 }
 
 func (s *Server) abortPendingApprovals(reason string) {
@@ -372,6 +447,7 @@ func (s *Server) abortActiveChat(reason string) bool {
 
 	s.turnMu.Lock()
 	cancel := s.activeTurnCancel
+	turnID := s.activeTurnID
 	done := s.activeTurnDone
 	s.turnMu.Unlock()
 
@@ -379,10 +455,24 @@ func (s *Server) abortActiveChat(reason string) bool {
 		return false
 	}
 	cancel()
+	s.abortPendingApprovals(reason)
 	if done != nil {
 		select {
 		case <-done:
 		case <-time.After(2 * time.Second):
+			// Force-release turn slot if a tool or network call ignored context cancellation
+			s.turnMu.Lock()
+			if s.activeTurnID == turnID {
+				s.activeTurnCtx = nil
+				s.activeTurnCancel = nil
+				s.activeTurnID = ""
+				s.activeTurnDone = nil
+			}
+			s.turnMu.Unlock()
+			s.hub.Publish("chat.error", map[string]any{
+				"turn_id": turnID,
+				"error":   reason,
+			})
 		}
 	}
 	return true
@@ -464,6 +554,7 @@ func (s *Server) buildMux() *http.ServeMux {
 	mux.HandleFunc("POST /api/v1/chat/btw", s.handleChatBtw)
 	mux.HandleFunc("POST /api/v1/chat/btw/promote", s.handleChatBtwPromote)
 	mux.HandleFunc("POST /api/v1/chat/btw/pin", s.handleChatBtwPin)
+	mux.HandleFunc("GET /api/v1/chat/approvals", s.handleChatApprovalsList)
 	mux.HandleFunc("POST /api/v1/chat/approval", s.handleChatApproval)
 	mux.HandleFunc("POST /api/v1/chat/compact", s.handleChatCompact)
 
@@ -585,21 +676,29 @@ func (s *Server) startChatTurn(prompt, threadID string) (string, error) {
 	turnCtx, cancel := context.WithCancel(context.Background())
 	turnDone := make(chan struct{})
 	turnID := fmt.Sprintf("web-%d", time.Now().UTC().UnixNano())
+	s.activeTurnCtx = turnCtx
 	s.activeTurnCancel = cancel
 	s.activeTurnID = turnID
 	s.activeTurnDone = turnDone
 	activeThread := run.ThreadID()
 	s.turnMu.Unlock()
 	go func() {
-		defer func() {
-			cancel()
-			s.turnMu.Lock()
-			s.activeTurnCancel = nil
-			s.activeTurnID = ""
-			s.activeTurnDone = nil
-			s.turnMu.Unlock()
-			close(turnDone)
-		}()
+		var releaseOnce sync.Once
+		releaseTurn := func() {
+			releaseOnce.Do(func() {
+				cancel()
+				s.turnMu.Lock()
+				if s.activeTurnID == turnID {
+					s.activeTurnCtx = nil
+					s.activeTurnCancel = nil
+					s.activeTurnID = ""
+					s.activeTurnDone = nil
+				}
+				s.turnMu.Unlock()
+				close(turnDone)
+			})
+		}
+		defer releaseTurn()
 
 		onDelta := func(kind, text string) {
 			switch kind {
@@ -614,6 +713,9 @@ func (s *Server) startChatTurn(prompt, threadID string) (string, error) {
 		}
 
 		reply, err := run.RunWithOutputStream(turnCtx, prompt, io.Discard, onDelta)
+		// Release active turn state before publishing chat.done / chat.error so
+		// immediate follow-up prompts dispatched by the client never race with a stale activeTurnCancel.
+		releaseTurn()
 		if err != nil {
 			s.hub.Publish("chat.error", map[string]any{
 				"thread_id": activeThread,

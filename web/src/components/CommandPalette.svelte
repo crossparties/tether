@@ -27,32 +27,62 @@
     selectedIdx = 0;
   }
 
-  const allItems = $derived.by((): PaletteItem[] => [
-    { id: 'view-chat', group: 'Navigate', label: 'Main Chat & Workbench', hint: 'chat', run: () => { app.activeView = 'chat'; close(); } },
-    { id: 'view-setup', group: 'Navigate', label: 'Setup Wizard & API Key Pool', hint: 'setup', run: () => { app.activeView = 'setup'; close(); } },
-    { id: 'view-mcp', group: 'Customize', label: 'External MCP Servers (/mcp)', hint: '/mcp', run: () => { app.activeView = 'customize'; app.customizeTab = 'mcp'; close(); } },
-    { id: 'view-skills', group: 'Customize', label: 'Agent Skills Editor (/skills)', hint: '/skills', run: () => { app.activeView = 'customize'; app.customizeTab = 'skills'; close(); } },
-    { id: 'view-memory', group: 'Customize', label: 'Substrate Decisions & Patterns (/memory)', hint: '/memory', run: () => { app.activeView = 'customize'; app.customizeTab = 'memory'; close(); } },
-    { id: 'view-settings', group: 'Navigate', label: 'Settings & Interactive Doctor (/settings)', hint: '/settings', run: () => { app.activeView = 'settings'; close(); } },
+  const allItems = $derived.by((): PaletteItem[] => {
+    const base: PaletteItem[] = [
+      { id: 'view-chat', group: 'Navigate', label: 'Main Chat & Workbench', hint: 'chat', run: () => { app.activeView = 'chat'; close(); } },
+      { id: 'view-setup', group: 'Navigate', label: 'Setup Wizard & API Key Pool', hint: 'setup', run: () => { app.activeView = 'setup'; close(); } },
+      { id: 'view-mcp', group: 'Customize', label: 'External MCP Servers (/mcp)', hint: '/mcp', run: () => { app.activeView = 'customize'; app.customizeTab = 'mcp'; close(); } },
+      { id: 'view-skills', group: 'Customize', label: 'Agent Skills Editor (/skills)', hint: '/skills', run: () => { app.activeView = 'customize'; app.customizeTab = 'skills'; close(); } },
+      { id: 'view-memory', group: 'Customize', label: 'Substrate Decisions & Patterns (/memory)', hint: '/memory', run: () => { app.activeView = 'customize'; app.customizeTab = 'memory'; close(); } },
+      { id: 'view-settings', group: 'Navigate', label: 'Settings & Interactive Doctor (/settings)', hint: '/settings', run: () => { app.activeView = 'settings'; close(); } },
 
-    { id: 'tab-files', group: 'Workbench', label: 'Files & Mounts + Ignore Tester', hint: 'drawer', run: () => openTab('files') },
-    { id: 'tab-diffs', group: 'Workbench', label: 'Diff & Safe 1-Click Undo', hint: 'drawer', run: () => openTab('diffs') },
-    { id: 'tab-planner', group: 'Workbench', label: 'Planner (.tether/PLAN.md)', hint: 'drawer', run: () => openTab('planner') },
-    { id: 'tab-todos', group: 'Workbench', label: 'Session Todos', hint: 'drawer', run: () => openTab('todos') },
-    { id: 'tab-term', group: 'Workbench', label: 'Interactive Terminal (PTY)', hint: 'drawer', run: () => openTab('terminal') },
-    { id: 'tab-usage', group: 'Workbench', label: 'Usage & Prompt Cache Waterfall', hint: 'drawer', run: () => openTab('usage') },
-    { id: 'tab-preview', group: 'Workbench', label: 'Sandboxed Browser Preview', hint: 'drawer', run: () => openTab('preview') },
+      { id: 'tab-files', group: 'Workbench', label: `Files & Mounts (${app.mounts?.files?.length ?? 0} mounted)`, hint: 'drawer', run: () => { app.filesSubView = 'mounted'; openTab('files'); } },
+      { id: 'tab-unmounted', group: 'Workbench', label: `Not Added / Auto-Ignored Files (${app.mounts?.unmounted_files?.length ?? 0} unmounted)`, hint: 'unmounted', run: () => { app.filesSubView = 'unmounted'; openTab('files'); } },
+      { id: 'tab-ignore', group: 'Workbench', label: '.tether/ignore & Built-in Secret Rules', hint: 'ignore', run: () => { app.filesSubView = 'ignore'; openTab('files'); } },
+      { id: 'tab-diffs', group: 'Workbench', label: 'Diff & Safe 1-Click Undo', hint: 'drawer', run: () => openTab('diffs') },
+      { id: 'tab-planner', group: 'Workbench', label: 'Planner (.tether/PLAN.md)', hint: 'drawer', run: () => openTab('planner') },
+      { id: 'tab-todos', group: 'Workbench', label: 'Session Todos', hint: 'drawer', run: () => openTab('todos') },
+      { id: 'tab-term', group: 'Workbench', label: 'Interactive Terminal (PTY)', hint: 'drawer', run: () => openTab('terminal') },
+      { id: 'tab-usage', group: 'Workbench', label: 'Usage & Prompt Cache Waterfall', hint: 'drawer', run: () => openTab('usage') },
+      { id: 'tab-preview', group: 'Workbench', label: 'Sandboxed Browser Preview', hint: 'drawer', run: () => openTab('preview') },
 
-    { id: 'mode-code', group: 'Mode', label: 'Switch to CODE Mode', hint: '/mode code', run: async () => { await app.switchMode('code'); close(); } },
-    { id: 'mode-plan', group: 'Mode', label: 'Switch to PLAN Mode', hint: '/mode plan', run: async () => { await app.switchMode('plan'); close(); } },
-    { id: 'mode-review', group: 'Mode', label: 'Switch to REVIEW Mode', hint: '/mode review', run: async () => { await app.switchMode('review'); close(); } },
+      { id: 'mode-code', group: 'Mode', label: 'Switch to CODE Mode', hint: '/mode code', run: async () => { await app.switchMode('code'); close(); } },
+      { id: 'mode-plan', group: 'Mode', label: 'Switch to PLAN Mode', hint: '/mode plan', run: async () => { await app.switchMode('plan'); close(); } },
+      { id: 'mode-review', group: 'Mode', label: 'Switch to REVIEW Mode', hint: '/mode review', run: async () => { await app.switchMode('review'); close(); } },
 
-    { id: 'act-project', group: 'Action', label: 'Open / Switch Project Workspace', hint: 'Ctrl+O', run: () => { close(); app.projectPickerOpen = true; } },
-    { id: 'act-thread', group: 'Action', label: 'New Discussion Thread', hint: 'thread', run: async () => { await app.createThread(); close(); } },
-    { id: 'act-btw', group: 'Action', label: 'Toggle Floating /btw Side-Chat', hint: '/btw', run: () => { app.btwOpen = !app.btwOpen; close(); } },
-    { id: 'act-compact', group: 'Action', label: 'Compact Now (EpisodicCondenser)', hint: '/compact', run: async () => { close(); await app.compactNow(); } },
-    { id: 'act-theme', group: 'Action', label: `Switch Theme (${app.theme === 'mocha' ? 'Latte Light' : 'Mocha Dark'})`, hint: 'theme', run: () => { app.toggleTheme(); close(); } },
-  ]);
+      { id: 'act-approvals', group: 'Action', label: `Open Approval & Crew Control Hub (${app.pendingApprovals.length} pending)`, hint: '/approvals', run: () => { close(); app.openApprovalHub('all'); } },
+      { id: 'act-project', group: 'Action', label: 'Open / Switch Project Workspace', hint: 'Ctrl+O', run: () => { close(); app.projectPickerOpen = true; } },
+      { id: 'act-thread', group: 'Action', label: 'New Discussion Thread', hint: 'thread', run: async () => { await app.createThread(); close(); } },
+      { id: 'act-btw', group: 'Action', label: 'Toggle Floating /btw Side-Chat', hint: '/btw', run: () => { app.btwOpen = !app.btwOpen; close(); } },
+      { id: 'act-compact', group: 'Action', label: 'Compact Now (EpisodicCondenser)', hint: '/compact', run: async () => { close(); await app.compactNow(); } },
+      { id: 'act-theme', group: 'Action', label: `Switch Theme (${app.theme === 'mocha' ? 'Latte Light' : 'Mocha Dark'})`, hint: 'theme', run: () => { app.toggleTheme(); close(); } },
+    ];
+
+    for (const uf of (app.mounts?.unmounted_files ?? []).slice(0, 40)) {
+      const reasonTag = uf.source === 'auto-secret' || uf.is_builtin ? 'Auto-Ignored Secret' : uf.matched_pattern || 'Unmounted';
+      base.push({
+        id: `mount-guarded-${uf.rel_path}`,
+        group: 'Mount File',
+        label: `+ Add to Project (Guarded): ${uf.rel_path}`,
+        hint: reasonTag,
+        run: async () => {
+          close();
+          await app.setFileMountMode(uf.rel_path, 'guarded');
+        },
+      });
+      base.push({
+        id: `mount-ro-${uf.rel_path}`,
+        group: 'Mount File',
+        label: `+ Add to Project (Read-Only): ${uf.rel_path}`,
+        hint: reasonTag,
+        run: async () => {
+          close();
+          await app.setFileMountMode(uf.rel_path, 'ro');
+        },
+      });
+    }
+    return base;
+  });
 
   const filtered = $derived.by(() => {
     const q = query.trim().toLowerCase();
@@ -104,7 +134,7 @@
           placeholder="Jump to view, workbench tab, mode, or /command…"
           bind:value={query}
         />
-        <span class="kbd">ESC</span>
+        <button type="button" class="kbd kbd-btn" onclick={close}>ESC</button>
       </div>
       <div class="pal-list pane-scroll">
         {#if filtered.length === 0}

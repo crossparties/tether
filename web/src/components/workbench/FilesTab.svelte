@@ -14,7 +14,6 @@
   let loadingFile = $state(false);
 
   // Ignore Rules & Impact Simulator
-  let showIgnorePanel = $state(false);
   let ignoreContent = $state('');
   let ignoreDirty = $state(false);
   let builtinPatterns = $state<string[]>([]);
@@ -44,7 +43,7 @@
 
   $effect(() => {
     app.mountsVersion;
-    if (showIgnorePanel && !ignoreDirty) loadIgnore();
+    if (app.filesSubView === 'ignore' && !ignoreDirty) loadIgnore();
   });
 
   async function openFile(relPath: string) {
@@ -73,13 +72,8 @@
 
   async function setMode(relPath: string, accessMode: AccessMode) {
     try {
-      await apiFetch('/api/v1/mounts/mode', {
-        method: 'PATCH',
-        body: JSON.stringify({ path: relPath, access_mode: accessMode }),
-      });
-      await app.refreshMounts(searchQ);
+      await app.setFileMountMode(relPath, accessMode);
       if (selectedPath === relPath) fileMode = accessMode;
-      app.notify(`Mount mode for ${relPath} -> ${accessMode.toUpperCase()}`, 'success');
     } catch (ex) {
       app.notify(ex instanceof Error ? ex.message : 'Failed to update mount mode', 'error');
     }
@@ -153,6 +147,13 @@
     return list.filter((f) => f.rel_path.toLowerCase().includes(q));
   });
 
+  const unmountedFiles = $derived.by(() => {
+    const q = searchQ.trim().toLowerCase();
+    const list = app.mounts?.unmounted_files ?? [];
+    if (!q) return list;
+    return list.filter((f) => f.rel_path.toLowerCase().includes(q) || (f.matched_pattern ?? '').toLowerCase().includes(q));
+  });
+
   function modePillClass(m: AccessMode) {
     if (m === 'rw') return 'pill-rw';
     if (m === 'guarded') return 'pill-guarded';
@@ -166,22 +167,39 @@
     <input
       class="input ft-search"
       type="text"
-      placeholder="Filter mounted files…"
+      placeholder="Filter mounted or unmounted files…"
       bind:value={searchQ}
     />
-    <button
-      class="btn btn-sm"
-      class:btn-primary={showIgnorePanel}
-      onclick={() => {
-        showIgnorePanel = !showIgnorePanel;
-        if (showIgnorePanel) loadIgnore();
-      }}
-    >
-      {showIgnorePanel ? 'Back to Viewer' : '.tether/ignore & Secrets'}
-    </button>
+    <div class="ft-subnav">
+      <button
+        class="btn btn-sm"
+        class:btn-primary={app.filesSubView === 'mounted'}
+        onclick={() => (app.filesSubView = 'mounted')}
+      >
+        Mounted ({app.mounts?.files?.length ?? 0})
+      </button>
+      <button
+        class="btn btn-sm"
+        class:btn-primary={app.filesSubView === 'unmounted'}
+        onclick={() => (app.filesSubView = 'unmounted')}
+        title="Workspace files NOT added to Tether (invisible to AI until mounted)"
+      >
+        Not Added ({app.mounts?.unmounted_files?.length ?? 0})
+      </button>
+      <button
+        class="btn btn-sm"
+        class:btn-primary={app.filesSubView === 'ignore'}
+        onclick={() => {
+          app.filesSubView = 'ignore';
+          loadIgnore();
+        }}
+      >
+        .tether/ignore
+      </button>
+    </div>
   </div>
 
-  {#if showIgnorePanel}
+  {#if app.filesSubView === 'ignore'}
     <div class="ignore-panel pane-scroll">
       <div class="card sec-box">
         <div class="sec-head">
@@ -251,6 +269,66 @@
           <div class="muted">Active parsed rules: {customRules.length}</div>
         {/if}
       </div>
+    </div>
+  {:else if app.filesSubView === 'unmounted'}
+    <div class="unmounted-panel pane-scroll">
+      <div class="unmounted-note card">
+        <div>
+          <strong>Not Added / Auto-Ignored Workspace Files</strong>
+          <p class="muted">
+            These files exist on disk in your workspace but are <strong>completely invisible to the AI Harness</strong> (excluded from RepoMap, FTS5 KB, <code>@file</code>, <code>glob</code>, <code>grep</code>, and shell reads). Click <strong>+ Guarded</strong> or <strong>+ RO</strong> to add a file into the Tether project when needed.
+          </p>
+        </div>
+      </div>
+
+      {#if unmountedFiles.length === 0}
+        <div class="empty-state">No unmounted or auto-ignored files found in workspace</div>
+      {:else}
+        <div class="unmounted-list">
+          {#each unmountedFiles as uf (uf.rel_path)}
+            <div class="unmounted-row card">
+              <div class="uf-info">
+                <span class="mono uf-path">{uf.rel_path}</span>
+                <div class="uf-badges">
+                  {#if uf.source === 'auto-secret' || uf.is_builtin}
+                    <span class="pill pill-danger">🔒 Auto-Ignored Secret ({uf.matched_pattern || 'builtin'})</span>
+                  {:else if uf.source === 'manual'}
+                    <span class="pill pill-guarded">Manually Unmounted</span>
+                  {:else}
+                    <span class="pill pill-muted">.tether/ignore ({uf.matched_pattern || 'rule'})</span>
+                  {/if}
+                  <span class="num muted">{uf.size_human}</span>
+                </div>
+              </div>
+              <div class="uf-actions">
+                <button
+                  class="btn btn-sm btn-warn"
+                  title="Add to project with mandatory user approval on writes (Guarded)"
+                  onclick={() => setMode(uf.rel_path, 'guarded')}
+                >
+                  + Guarded
+                </button>
+                <button
+                  class="btn btn-sm btn-crew"
+                  title="Add to project as Read-Only (RO)"
+                  onclick={() => setMode(uf.rel_path, 'ro')}
+                >
+                  + RO
+                </button>
+                {#if !uf.is_builtin && uf.source !== 'auto-secret'}
+                  <button
+                    class="btn btn-sm btn-success"
+                    title="Add to project with Read-Write access (RW)"
+                    onclick={() => setMode(uf.rel_path, 'rw')}
+                  >
+                    + RW
+                  </button>
+                {/if}
+              </div>
+            </div>
+          {/each}
+        </div>
+      {/if}
     </div>
   {:else}
     <div class="ft-split">
@@ -326,6 +404,60 @@
     display: flex;
     gap: 6px;
     align-items: center;
+    flex-wrap: wrap;
+  }
+  .ft-subnav {
+    display: flex;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .unmounted-panel {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .unmounted-note {
+    padding: 8px 10px;
+    background: var(--mantle);
+    border-color: var(--border-subtle);
+    font-size: 12px;
+  }
+  .unmounted-note p {
+    margin: 4px 0 0;
+  }
+  .unmounted-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .unmounted-row {
+    padding: 8px 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    background: var(--surface0);
+  }
+  .uf-info {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+  .uf-path {
+    font-size: 12.5px;
+    color: var(--text);
+    word-break: break-all;
+  }
+  .uf-badges,
+  .uf-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
   }
   .ft-search {
     padding: 5px 8px;

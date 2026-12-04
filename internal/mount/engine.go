@@ -336,14 +336,22 @@ func (e *Engine) AuthorizePathForActor(rawPath string, op Operation, mode, actor
 		isMissing = true
 	}
 
-	// Built-in secret/substrate protection (cannot be negated by user rules).
+	manualMode, hasManual := e.GetMountedMode(relSlash)
+
+	// Built-in secret/substrate protection (cannot be negated by user .tether/ignore rules).
 	// Explicit Planner exception applies ONLY to symlink-verified .tether/PLAN.md.
+	// User-owned secret files (e.g. .env, creds.json) remain auto-ignored by default,
+	// but can be explicitly mounted as Guarded or RO by the user in mounted_files
+	// (never internal substrate paths like .git, .tether, session.db, cache.db, or .ssh).
 	if relSlash != ".tether/PLAN.md" {
 		e.mu.RLock()
 		builtins := e.builtin
 		e.mu.RUnlock()
 		for _, r := range builtins {
 			if r.Matches(relSlash, isDir) {
+				if !IsInternalSubstrateRel(relSlash) && hasManual && (manualMode == AccessGuarded || manualMode == AccessRO) {
+					break
+				}
 				rc := r
 				return Decision{
 					Allowed:        false,
@@ -362,6 +370,7 @@ func (e *Engine) AuthorizePathForActor(rawPath string, op Operation, mode, actor
 	}
 
 	// User .tether/ignore rules (last match wins; supports !negation).
+	// An explicit non-ignored manual mount in mounted_files overrides custom ignore rules.
 	e.mu.RLock()
 	custom := e.custom
 	e.mu.RUnlock()
@@ -377,7 +386,7 @@ func (e *Engine) AuthorizePathForActor(rawPath string, op Operation, mode, actor
 			}
 		}
 	}
-	if matchedRule != nil {
+	if matchedRule != nil && !(hasManual && manualMode != AccessIgnored) {
 		return Decision{
 			Allowed:        false,
 			RelPath:        relSlash,
@@ -392,8 +401,8 @@ func (e *Engine) AuthorizePathForActor(rawPath string, op Operation, mode, actor
 	}
 
 	accessMode := AccessRW
-	if mMode, ok := e.GetMountedMode(relSlash); ok {
-		accessMode = mMode
+	if hasManual {
+		accessMode = manualMode
 	}
 	// Policy/ignore files (.tetherignore, .gitignore) must never default to silent
 	// auto-approved rw: keep them readable, and require guarded approval on writes.

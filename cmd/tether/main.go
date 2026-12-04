@@ -615,15 +615,21 @@ func buildTUIBridge(runner *harness.Runner, engine *core.Engine) *tui.AgentBridg
 				// routine undoable workspace edits in CODE mode, plan artifacts
 				// in PLAN mode) never interrupt the user unless ForceAsk is set
 				// (e.g. a delegate_critical=false Crew worker).
+				var escalationReason string
 				if !d.ForceAsk {
-					if ok, _ := safety.IsNonCriticalTool(mode, d.Tool, target, d.Command, ws); ok {
+					ok, ncReason := safety.IsNonCriticalTool(mode, d.Tool, target, d.Command, ws, d.Content)
+					if ok {
 						return mcp.VerdictOnce, true
 					}
+					escalationReason = ncReason
 				}
 				risk, reason := safety.ClassifyRisk(d.Tool, target)
 				if !d.ForceAsk && risk == safety.RiskLow {
 					// e.g. temp/cache writes: not critical, no prompt.
 					return mcp.VerdictOnce, true
+				}
+				if strings.TrimSpace(escalationReason) != "" {
+					reason = escalationReason
 				}
 				var scopeHint string
 				if d.Command != "" {
@@ -645,8 +651,12 @@ func buildTUIBridge(runner *harness.Runner, engine *core.Engine) *tui.AgentBridg
 				if strings.TrimSpace(diffRaw) != "" {
 					diffLines = strings.Split(strings.TrimRight(diffRaw, "\n"), "\n")
 				}
+				agentName := strings.TrimSpace(d.ActorName)
+				if agentName == "" {
+					agentName = "Main Agent"
+				}
 				choice := views.ApprovalOptionIndex(askFn(tui.ApprovalRequest{
-					AgentName:      "Main Agent",
+					AgentName:      agentName,
 					ActionType:     d.Tool,
 					Target:         target,
 					ScopeHint:      scopeHint,

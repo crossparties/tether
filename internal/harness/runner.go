@@ -173,12 +173,15 @@ func ResolveConfig(engine *core.Engine, cfg Config) Config {
 		cfg.APIKey = savedEntry.APIKey
 	}
 	if cfg.MaxSteps <= 0 {
-		cfg.MaxSteps = 80
+		cfg.MaxSteps = 0 // 0 = Unlimited steps (guarded by stuck_detection & EpisodicCondenser)
 		// Project setting > built-in default, but an explicit flag still wins
 		// because it arrives with MaxSteps already set.
 		if engine != nil {
 			if v, err := engine.GetProjectSetting("max_steps"); err == nil && v != "" {
-				if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				if v == "35" || v == "80" || v == "200" {
+					// Migrate legacy hardcoded Web UI / CLI step caps to Unlimited (0)
+					_ = engine.SetProjectSetting("max_steps", "0")
+				} else if n, err := strconv.Atoi(v); err == nil && n > 0 {
 					cfg.MaxSteps = n
 				}
 			}
@@ -252,6 +255,7 @@ func NewRunner(engine *core.Engine, cfg Config) *Runner {
 
 	mcpSrv := mcp.NewServer(engine)
 	mcpSrv.SetActorID("main")
+	mcpSrv.SetActorName("Main Agent")
 
 	threadID := ""
 	if engine != nil {
@@ -817,6 +821,16 @@ func (r *Runner) ensureActiveKey(ctx context.Context) error {
 	return nil
 }
 
+// SetMaxSteps updates the active runner's step cap at runtime (0 = unlimited).
+func (r *Runner) SetMaxSteps(n int) {
+	if n < 0 {
+		n = 0
+	}
+	r.mu.Lock()
+	r.cfg.MaxSteps = n
+	r.mu.Unlock()
+}
+
 func (r *Runner) nextTurnID() string {
 	seq := r.turnSeq.Add(1)
 	ts := time.Now().UTC().Format("20060102T150405.000")
@@ -863,6 +877,10 @@ func (r *Runner) runWithOptions(ctx context.Context, prompt string, out io.Write
 	if r.mcp != nil && r.engine != nil {
 		r.mcp.SetSnapshotContext(snapshot.New(r.engine.Workspace), turnID, crewID)
 	}
+	if r.mcp != nil {
+		r.mcp.SetTurnContext(ctx)
+		defer r.mcp.SetTurnContext(nil)
+	}
 
 	userMsg := chatMessage{Role: "user", Content: userContent}
 	var messages []chatMessage
@@ -890,13 +908,14 @@ func (r *Runner) runWithOptions(ctx context.Context, prompt string, out io.Write
 
 	var lastCallSig, lastErrSig, lastStepSig string
 	callStreak, errStreak, stepStreak := 0, 0, 0
+	seenCallCounts := make(map[string]int)
 	step0Committed := false
 
 	// 2. Agentic Tool-Execution Loop (strictly append-only; no per-step sliding compaction)
-	for step := 0; step < maxSteps; step++ {
+	for step := 0; maxSteps <= 0 || step < maxSteps; step++ {
 		if step > 0 {
-			if should, _ := r.ShouldCondense(messages); should {
-				if condensed, res, cerr := r.condenseMessages(ctx, messages, false); cerr == nil && res.Condensed {
+			if should, _ := r.ShouldCondenseMidTurn(messages); should {
+				if condensed, res, cerr := r.condenseMessages(ctx, messages, true); cerr == nil && res.Condensed {
 					messages = condensed
 					r.mu.Lock()
 					r.invalidateCondensedFileHashesLocked(messages)
@@ -992,19 +1011,30 @@ func (r *Runner) runWithOptions(ctx context.Context, prompt string, out io.Write
 			continue
 		}
 
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		outcomes := r.executeToolCallsStatusWithCtx(ctx, msg.ToolCalls, effectiveOut)
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		stepSigs := make([]string, len(msg.ToolCalls))
 		var stuckTool string
 		for i, tc := range msg.ToolCalls {
+			outText := outcomes[i].text
+			sig := toolCallSignature(tc.Function.Name, tc.Function.Arguments, outText)
+			stepSigs[i] = sig
+			seenCallCounts[sig]++
+			if isReadOnlyToolCall(tc) && (seenCallCounts[sig] == 2 || seenCallCounts[sig] == 3) {
+				outText += "\n\n[TETHER HARNESS NOTICE: You have already executed this exact read/search tool call earlier in this turn and received the same output. Do NOT re-read the same files in a loop; synthesize what you already know and provide your answer or proceed to the next distinct step.]"
+			}
 			toolMsg := chatMessage{
 				Role:       "tool",
 				ToolCallID: tc.ID,
-				Content:    outcomes[i].text,
+				Content:    outText,
 			}
 			messages = append(messages, toolMsg)
 			r.persistMessageEvent("tool", usageID, toolMsg)
-			sig := toolCallSignature(tc.Function.Name, tc.Function.Arguments, outcomes[i].text)
-			stepSigs[i] = sig
 			if sig == lastCallSig {
 				callStreak++
 			} else {
@@ -1023,7 +1053,7 @@ func (r *Runner) runWithOptions(ctx context.Context, prompt string, out io.Write
 				lastErrSig = ""
 				errStreak = 0
 			}
-			if stuckTool == "" && (callStreak >= defaultStuckRepeatLimit || errStreak >= defaultStuckRepeatLimit) {
+			if stuckTool == "" && (callStreak >= defaultStuckRepeatLimit || errStreak >= defaultStuckRepeatLimit || seenCallCounts[sig] >= 4) {
 				stuckTool = tc.Function.Name
 			}
 		}
@@ -1111,44 +1141,133 @@ func (r *Runner) executeToolCallsStatusWithCtx(ctx context.Context, calls []tool
 	var execFn func(toolCall) toolOutcome
 	if r.execTool != nil {
 		execFn = func(tc toolCall) toolOutcome {
+			if ctx.Err() != nil {
+				return toolOutcome{text: "turn aborted", isErr: true}
+			}
 			return toolOutcome{text: r.execTool(tc)}
 		}
 	} else {
 		execFn = func(tc toolCall) toolOutcome {
+			if ctx.Err() != nil {
+				return toolOutcome{text: "turn aborted", isErr: true}
+			}
 			txt, isErr := r.executeGuardedToolStatusWithCtx(ctx, tc, out)
 			return toolOutcome{text: txt, isErr: isErr}
 		}
 	}
 	results := make([]toolOutcome, len(calls))
 	for i := 0; i < len(calls); {
-		if !isReadOnlyToolCall(calls[i]) {
-			results[i] = execFn(calls[i])
-			i++
+		if ctx.Err() != nil {
+			for k := i; k < len(calls); k++ {
+				results[k] = toolOutcome{text: "turn aborted", isErr: true}
+			}
+			break
+		}
+		if isReadOnlyToolCall(calls[i]) {
+			j := i + 1
+			for j < len(calls) && isReadOnlyToolCall(calls[j]) {
+				j++
+			}
+			if j-i == 1 {
+				results[i] = execFn(calls[i])
+			} else {
+				sem := make(chan struct{}, defaultMaxParallelReadTools)
+				var wg sync.WaitGroup
+				for k := i; k < j; k++ {
+					wg.Add(1)
+					go func(idx int, tc toolCall) {
+						defer wg.Done()
+						sem <- struct{}{}
+						defer func() { <-sem }()
+						results[idx] = execFn(tc)
+					}(k, calls[k])
+				}
+				wg.Wait()
+			}
+			i = j
 			continue
 		}
-		j := i + 1
-		for j < len(calls) && isReadOnlyToolCall(calls[j]) {
-			j++
-		}
-		if j-i == 1 {
-			results[i] = execFn(calls[i])
-		} else {
-			sem := make(chan struct{}, defaultMaxParallelReadTools)
-			var wg sync.WaitGroup
-			for k := i; k < j; k++ {
-				wg.Add(1)
-				go func(idx int, tc toolCall) {
-					defer wg.Done()
-					sem <- struct{}{}
-					defer func() { <-sem }()
-					results[idx] = execFn(tc)
-				}(k, calls[k])
+
+		// Concurrent Crew Spawning: when Main dispatches multiple crew_create calls in one step,
+		// run the isolated Crew workers in parallel so their proposals/tasks execute simultaneously.
+		if calls[i].Function.Name == "crew_create" && r.execTool == nil {
+			j := i + 1
+			for j < len(calls) && calls[j].Function.Name == "crew_create" {
+				j++
 			}
-			wg.Wait()
+			if j-i > 1 {
+				var wg sync.WaitGroup
+				for k := i; k < j; k++ {
+					wg.Add(1)
+					go func(idx int, tc toolCall) {
+						defer wg.Done()
+						results[idx] = execFn(tc)
+					}(k, calls[k])
+				}
+				wg.Wait()
+				i = j
+				continue
+			}
 		}
-		i = j
+
+		// Parallel Batch Approval Pre-Flight: when a turn step contains multiple mutating
+		// tool calls (e.g. 5 write_file / edit_file / run_command calls), fire all required
+		// interactive approval gates in parallel so the user sees all 5 in the Approval List
+		// at once and can approve them in one batch, then execute the approved mutations in order.
+		if r.execTool == nil && r.mcp != nil && isBatchPreflightCandidate(calls[i]) {
+			j := i + 1
+			for j < len(calls) && isBatchPreflightCandidate(calls[j]) {
+				j++
+			}
+			if j-i > 1 {
+				batchID := fmt.Sprintf("batch-%d", r.turnSeq.Load())
+				batchTotal := j - i
+				preflightDenied := make([]string, batchTotal)
+				preflightRejected := make([]bool, batchTotal)
+				var wg sync.WaitGroup
+				for k := i; k < j; k++ {
+					wg.Add(1)
+					go func(offset int, tc toolCall) {
+						defer wg.Done()
+						msg, rej := r.mcp.PreflightMutation(
+							tc.Function.Name,
+							json.RawMessage(tc.Function.Arguments),
+							batchID,
+							offset+1,
+							batchTotal,
+						)
+						preflightDenied[offset] = msg
+						preflightRejected[offset] = rej
+					}(k-i, calls[k])
+				}
+				wg.Wait()
+
+				for k := i; k < j; k++ {
+					offset := k - i
+					if preflightRejected[offset] {
+						results[k] = toolOutcome{text: preflightDenied[offset], isErr: true}
+						continue
+					}
+					results[k] = execFn(calls[k])
+				}
+				i = j
+				continue
+			}
+		}
+
+		results[i] = execFn(calls[i])
+		i++
 	}
 	return results
+}
+
+func isBatchPreflightCandidate(tc toolCall) bool {
+	switch tc.Function.Name {
+	case "write_file", "edit_file", "run_command":
+		return !isReadOnlyToolCall(tc)
+	default:
+		return false
+	}
 }
 
 func (r *Runner) executeGuardedTool(tc toolCall) string {

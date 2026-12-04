@@ -15,7 +15,7 @@
   let contextWindow = $state('128000');
   let condenseRatio = $state('0.72');
   let condenseMaxEvents = $state('40');
-  let maxSteps = $state('35');
+  let maxSteps = $state('0');
   let delegateCriticalDefault = $state(false);
   let saving = $state(false);
 
@@ -35,7 +35,8 @@
       contextWindow = setRes.project_settings?.context_window ?? String(setRes.context_window ?? 128000);
       condenseRatio = setRes.project_settings?.condense_threshold_ratio ?? '0.72';
       condenseMaxEvents = setRes.project_settings?.condense_max_events ?? '40';
-      maxSteps = setRes.project_settings?.max_steps ?? '35';
+      const rawSteps = setRes.project_settings?.max_steps ?? '0';
+      maxSteps = rawSteps === '35' || rawSteps === '80' || rawSteps === '200' ? '0' : rawSteps;
       delegateCriticalDefault =
         Boolean(setRes.global?.delegate_critical_default) ||
         setRes.project_settings?.delegate_critical === 'true';
@@ -185,8 +186,8 @@
 
       <div class="frow2">
         <label class="field">
-          <span>Max Turn Steps</span>
-          <input class="input num" bind:value={maxSteps} />
+          <span>Max Turn Steps (0 = Unlimited)</span>
+          <input class="input num" bind:value={maxSteps} placeholder="0 (Unlimited)" />
         </label>
         <label class="chk-field">
           <input type="checkbox" bind:checked={delegateCriticalDefault} />

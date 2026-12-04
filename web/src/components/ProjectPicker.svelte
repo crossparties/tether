@@ -58,7 +58,7 @@
           <h3>Open Project Workspace</h3>
           <span class="muted">Active: <code class="mono">{app.project?.workspace ?? '—'}</code></span>
         </div>
-        <button class="btn btn-sm" onclick={() => (app.projectPickerOpen = false)}>Close</button>
+        <button class="btn btn-sm" onclick={() => (app.projectPickerOpen = false)}>Close <span class="kbd">ESC</span></button>
       </div>
 
       <form

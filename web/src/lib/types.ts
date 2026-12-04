@@ -111,6 +111,9 @@ export interface ProjectInfo {
   model?: string;
   pinned_key_id?: string;
   thread_id?: string;
+  turn_active?: boolean;
+  active_turn_id?: string;
+  pending_approvals?: PendingApproval[];
 }
 
 export interface ProjectBrowseEntry {
@@ -150,6 +153,9 @@ export interface MountedFileView {
   size_human: string;
   access_mode: AccessMode;
   source: string;
+  matched_pattern?: string;
+  reason?: string;
+  is_builtin?: boolean;
   lease_crew_id?: string;
   lease_expires_at?: string;
 }
@@ -158,6 +164,7 @@ export interface MountsListResponse {
   workspace: string;
   mode: GovernanceMode;
   files: MountedFileView[];
+  unmounted_files?: MountedFileView[];
   leases: LeaseInfo[] | null;
   builtin_patterns: string[];
   custom_rules: IgnoreRule[] | null;
@@ -253,6 +260,12 @@ export interface PendingApproval {
   risk?: string;
   reason?: string;
   force_ask?: boolean;
+  actor_id?: string;
+  actor_name?: string;
+  batch_id?: string;
+  batch_index?: number;
+  batch_total?: number;
+  created_at?: string;
 }
 
 export interface CrewSession {

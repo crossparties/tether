@@ -1,6 +1,7 @@
 import { ApiError, apiFetch, setCsrfToken } from './api';
 import { extractClarificationQuestions } from './markdown';
 import type {
+  AccessMode,
   AppView,
   AuthSession,
   ChatTimelineItem,
@@ -91,12 +92,15 @@ class TetherStore {
 
   activeView = $state<AppView>('chat');
   workbenchTab = $state<WorkbenchTab>('files');
+  filesSubView = $state<'mounted' | 'unmounted' | 'ignore'>('mounted');
   customizeTab = $state<CustomizeTab>('mcp');
   drawerOpen = $state(true);
 
   commandPaletteOpen = $state(false);
   projectPickerOpen = $state(false);
   btwOpen = $state(false);
+  approvalHubOpen = $state(false);
+  approvalHubFilter = $state<'all' | string>('all'); // 'all' | 'main' | crew_id
 
   sseConnected = $state(false);
   toast = $state<{ id: number; kind: 'info' | 'success' | 'warn' | 'error'; text: string } | null>(null);
@@ -140,8 +144,11 @@ class TetherStore {
   mountsVersion = $state(0);
 
   private es: EventSource | null = null;
+  private turnWatchdog: ReturnType<typeof setInterval> | null = null;
+  private dispatchingCount = 0;
   private toastSeq = 0;
   private timelineSeq = 0;
+  private abortedByUser = false;
   private prevMainCalls = 0;
   private prevMainCached = 0;
   private prevMainMiss = 0;
@@ -221,6 +228,20 @@ class TetherStore {
     if (proj) {
       this.project = proj;
       this.mode = proj.mode;
+      if (typeof proj.turn_active === 'boolean') {
+        this.turnActive = proj.turn_active;
+        if (proj.turn_active) {
+          this.startTurnWatchdog();
+        } else {
+          this.stopTurnWatchdog();
+        }
+      }
+      if (typeof proj.active_turn_id === 'string') {
+        this.activeTurnId = proj.active_turn_id;
+      }
+      if (Array.isArray(proj.pending_approvals)) {
+        this.pendingApprovals = proj.pending_approvals;
+      }
     }
     if (setup) {
       this.setupStatus = setup;
@@ -300,6 +321,20 @@ class TetherStore {
       this.mounts = res;
       this.mountsVersion++;
     }
+  }
+
+  async setFileMountMode(relPath: string, accessMode: AccessMode) {
+    await apiFetch('/api/v1/mounts/mode', {
+      method: 'PATCH',
+      body: JSON.stringify({ path: relPath, access_mode: accessMode }),
+    });
+    await this.refreshMounts();
+    this.notify(
+      accessMode === 'ignored'
+        ? `Unmounted ${relPath} from Tether project (invisible to AI)`
+        : `Mounted ${relPath} as ${accessMode.toUpperCase()}`,
+      'success'
+    );
   }
 
   async refreshDiffs() {
@@ -390,6 +425,10 @@ class TetherStore {
     if (!prompt) return;
 
     // Handle local slash-command ergonomics cleanly while preserving backend parity
+    if (prompt === '/approvals' || prompt === '/approval') {
+      this.openApprovalHub('all');
+      return;
+    }
     if (prompt === '/compact') {
       await this.compactNow();
       return;
@@ -420,17 +459,63 @@ class TetherStore {
     await this.dispatchChatPrompt(prompt);
   }
 
+  private startTurnWatchdog() {
+    if (this.turnWatchdog) return;
+    this.turnWatchdog = setInterval(async () => {
+      if (!this.turnActive) {
+        this.stopTurnWatchdog();
+        return;
+      }
+      if (this.dispatchingCount > 0) return;
+      try {
+        const res = await apiFetch<{
+          turn_active: boolean;
+          active_turn_id: string;
+          pending_approvals: PendingApproval[];
+        }>('/api/v1/chat/approvals');
+        if (Array.isArray(res.pending_approvals)) {
+          this.pendingApprovals = res.pending_approvals;
+        }
+        if (!res.turn_active && this.dispatchingCount === 0 && this.turnActive) {
+          // Backend turn already finished (e.g. SSE dropped or event was missed); reconcile cleanly
+          this.timeline = this.timeline.map((m) => (m.streaming ? { ...m, streaming: false } : m));
+          this.turnActive = false;
+          this.activeTurnId = '';
+          this.stopTurnWatchdog();
+          await Promise.all([this.refreshTokens(), this.refreshCrews(), this.refreshThreads()]).catch(() => {});
+          if (this.activeThreadId) {
+            await this.loadThreadEvents(this.activeThreadId).catch(() => {});
+          }
+          await this.flushNextQueuedPrompt();
+        }
+      } catch {
+        // Ignore transient network errors during poll
+      }
+    }, 2000);
+  }
+
+  private stopTurnWatchdog() {
+    if (this.turnWatchdog) {
+      clearInterval(this.turnWatchdog);
+      this.turnWatchdog = null;
+    }
+  }
+
   private async dispatchChatPrompt(prompt: string) {
+    this.abortedByUser = false;
+    const localMsgId = `local-u-${++this.timelineSeq}`;
     this.timeline = [
       ...this.timeline,
       {
-        id: `local-u-${++this.timelineSeq}`,
+        id: localMsgId,
         kind: 'user',
         role: 'user',
         content: prompt,
       },
     ];
     this.turnActive = true;
+    this.startTurnWatchdog();
+    this.dispatchingCount++;
     try {
       const res = await apiFetch<{ accepted: boolean; turn_id: string; thread_id: string }>('/api/v1/chat/send', {
         method: 'POST',
@@ -440,11 +525,24 @@ class TetherStore {
       if (res.thread_id) this.activeThreadId = res.thread_id;
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
-        // Active turn started concurrently; queue cleanly
-        this.queuedPrompts = [...this.queuedPrompts, prompt];
+        // Active turn still finishing or started concurrently; remove optimistic bubble and re-queue at front
+        this.timeline = this.timeline.filter((m) => m.id !== localMsgId);
+        if (!this.queuedPrompts.includes(prompt)) {
+          this.queuedPrompts = [prompt, ...this.queuedPrompts];
+        }
+        await this.refreshApprovals();
+        if (!this.turnActive) {
+          this.stopTurnWatchdog();
+          setTimeout(() => {
+            if (!this.turnActive && this.queuedPrompts.length > 0) {
+              void this.flushNextQueuedPrompt();
+            }
+          }, 120);
+        }
         return;
       }
       this.turnActive = false;
+      this.stopTurnWatchdog();
       this.timeline = [
         ...this.timeline,
         {
@@ -453,6 +551,33 @@ class TetherStore {
           content: err instanceof Error ? err.message : 'Failed to send prompt',
         },
       ];
+    } finally {
+      this.dispatchingCount = Math.max(0, this.dispatchingCount - 1);
+    }
+  }
+
+  async flushNextQueuedPrompt() {
+    if (this.turnActive || this.queuedPrompts.length === 0) return;
+    const [next, ...rest] = this.queuedPrompts;
+    this.queuedPrompts = rest;
+    if (next && next.trim()) {
+      await this.dispatchChatPrompt(next);
+    }
+  }
+
+  async sendQueuedPromptNow(index: number) {
+    if (index < 0 || index >= this.queuedPrompts.length) return;
+    if (this.turnActive) {
+      await this.refreshApprovals();
+      if (this.turnActive) {
+        this.notify('Wait for current turn to finish or click Abort first', 'warn');
+        return;
+      }
+    }
+    const target = this.queuedPrompts[index];
+    this.queuedPrompts = this.queuedPrompts.filter((_, i) => i !== index);
+    if (target && target.trim()) {
+      await this.dispatchChatPrompt(target);
     }
   }
 
@@ -461,8 +586,17 @@ class TetherStore {
   }
 
   async abortChat() {
+    this.abortedByUser = true;
     this.queuedPrompts = [];
-    await apiFetch('/api/v1/chat/abort', { method: 'POST', body: JSON.stringify({}) });
+    try {
+      await apiFetch('/api/v1/chat/abort', { method: 'POST', body: JSON.stringify({}) });
+    } finally {
+      this.turnActive = false;
+      this.activeTurnId = '';
+      this.pendingApprovals = [];
+      this.stopTurnWatchdog();
+      this.timeline = this.timeline.map((m) => (m.streaming ? { ...m, streaming: false } : m));
+    }
   }
 
   async compactNow() {
@@ -479,12 +613,60 @@ class TetherStore {
     }
   }
 
+  openApprovalHub(filter: 'all' | string = 'all') {
+    this.approvalHubFilter = filter;
+    this.approvalHubOpen = true;
+  }
+
+  async refreshApprovals() {
+    const res = await apiFetch<{
+      turn_active: boolean;
+      active_turn_id: string;
+      pending_approvals: PendingApproval[];
+    }>('/api/v1/chat/approvals').catch(() => null);
+    if (res) {
+      this.turnActive = res.turn_active;
+      this.activeTurnId = res.active_turn_id ?? '';
+      this.pendingApprovals = res.pending_approvals ?? [];
+    }
+  }
+
   async submitApproval(id: string, verdict: 'once' | 'folder' | 'session' | 'reject', reason = '') {
     await apiFetch('/api/v1/chat/approval', {
       method: 'POST',
       body: JSON.stringify({ id, verdict, reason }),
     });
     this.pendingApprovals = this.pendingApprovals.filter((p) => p.id !== id);
+  }
+
+  async submitBatchApprovals(
+    verdict: 'once' | 'folder' | 'session' | 'reject',
+    options: { ids?: string[]; all?: boolean; actorId?: string; reason?: string } = {}
+  ) {
+    const res = await apiFetch<{ ok: boolean; ids?: string[]; count?: number }>('/api/v1/chat/approval', {
+      method: 'POST',
+      body: JSON.stringify({
+        ids: options.ids,
+        all: options.all ?? false,
+        actor_id: options.actorId ?? '',
+        verdict,
+        reason: options.reason ?? '',
+      }),
+    });
+    const removed = new Set(res.ids ?? options.ids ?? []);
+    if (options.all && !options.actorId) {
+      this.pendingApprovals = [];
+    } else if (options.actorId) {
+      this.pendingApprovals = this.pendingApprovals.filter(
+        (p) => (p.actor_id || 'main') !== options.actorId && !removed.has(p.id)
+      );
+    } else {
+      this.pendingApprovals = this.pendingApprovals.filter((p) => !removed.has(p.id));
+    }
+    this.notify(
+      `${verdict === 'reject' ? 'Rejected' : 'Approved'} ${res.count ?? (removed.size || 1)} request(s)`,
+      verdict === 'reject' ? 'warn' : 'success'
+    );
   }
 
   async sendBtw(question: string) {
@@ -555,8 +737,37 @@ class TetherStore {
     const es = new EventSource('/api/v1/events');
     this.es = es;
 
-    es.addEventListener('connected', () => {
+    es.addEventListener('connected', async (ev) => {
       this.sseConnected = true;
+      const wasActive = this.turnActive;
+      const d = safeJSON<{
+        turn_active?: boolean;
+        active_turn_id?: string;
+        pending_approvals?: PendingApproval[];
+      }>(ev.data);
+      if (d) {
+        if (typeof d.turn_active === 'boolean') {
+          this.turnActive = d.turn_active;
+          if (d.turn_active) {
+            this.startTurnWatchdog();
+          } else {
+            this.stopTurnWatchdog();
+          }
+        }
+        if (typeof d.active_turn_id === 'string') {
+          this.activeTurnId = d.active_turn_id;
+        }
+        if (Array.isArray(d.pending_approvals)) {
+          this.pendingApprovals = d.pending_approvals;
+        }
+        if (wasActive && d.turn_active === false && this.dispatchingCount === 0) {
+          this.timeline = this.timeline.map((m) => (m.streaming ? { ...m, streaming: false } : m));
+          if (this.activeThreadId) {
+            await this.loadThreadEvents(this.activeThreadId).catch(() => {});
+          }
+          await this.flushNextQueuedPrompt();
+        }
+      }
     });
 
     es.onerror = () => {
@@ -632,16 +843,17 @@ class TetherStore {
 
       this.turnActive = false;
       this.activeTurnId = '';
-      await Promise.all([this.refreshTokens(), this.refreshCrews(), this.refreshThreads()]);
-      if (this.activeThreadId) {
-        // Reload persisted thread events cleanly so tool calls & condensed history align 1-to-1
-        await this.loadThreadEvents(this.activeThreadId);
+      this.stopTurnWatchdog();
+      try {
+        await Promise.all([this.refreshTokens(), this.refreshCrews(), this.refreshThreads()]);
+        if (this.activeThreadId) {
+          // Reload persisted thread events cleanly so tool calls & condensed history align 1-to-1
+          await this.loadThreadEvents(this.activeThreadId);
+        }
+      } catch {
+        // Non-fatal refresh error; never block queued follow-up prompts
       }
-      if (this.queuedPrompts.length > 0) {
-        const [next, ...rest] = this.queuedPrompts;
-        this.queuedPrompts = rest;
-        await this.dispatchChatPrompt(next);
-      }
+      await this.flushNextQueuedPrompt();
     });
 
     es.addEventListener('chat.error', async (ev) => {
@@ -658,7 +870,11 @@ class TetherStore {
       ];
       this.turnActive = false;
       this.activeTurnId = '';
-      await this.refreshTokens();
+      this.stopTurnWatchdog();
+      await this.refreshTokens().catch(() => {});
+      if (!this.abortedByUser && this.queuedPrompts.length > 0) {
+        await this.flushNextQueuedPrompt();
+      }
     });
 
     for (const noticeKind of ['keys.switched', 'stream.retry_reset', 'stuck_detection'] as const) {
@@ -754,6 +970,7 @@ class TetherStore {
   }
 
   disconnectSSE() {
+    this.stopTurnWatchdog();
     if (this.es) {
       this.es.close();
       this.es = null;

@@ -66,7 +66,9 @@ type Server struct {
 	snapshotStore  *snapshot.Store
 	snapshotTurn   string
 	snapshotCrew   string
+	turnCtx        context.Context
 	actorID        string
+	actorName      string
 	readOnly       bool
 	forceAskWrites bool
 }
@@ -92,10 +94,16 @@ type Decision struct {
 	Tool        string // tool requesting the change, e.g. "write_file"
 	Command     string // shell command, empty for file changes
 	Path        string // path the change targets, empty for commands
+	Content     string // file content or replacement payload being written
 	Label       string // one-line subject used in the heading
 	Preview     string // rendered diff (collapsed after maxDiffLines), or a description for commands
 	FullPreview string // untruncated diff for "View full diff"
 	ForceAsk    bool   // when true, callers must not auto-approve via non-critical/low-risk heuristics
+	ActorID     string // "main" or Crew session ID (e.g. "crew-a1b2c3d4")
+	ActorName   string // Human-readable requester label (e.g. "Main Agent" or "Crew [refactor]")
+	BatchID     string // Optional batch identifier when multiple decisions are submitted together
+	BatchIndex  int    // 1-based index within a multi-tool batch
+	BatchTotal  int    // Total items in the multi-tool batch
 }
 
 // SetAskPolicy installs the interactive asker. Passing nil restores the
@@ -161,6 +169,32 @@ func (s *Server) SetActorID(actorID string) {
 	}
 }
 
+// SetActorName configures the human-readable actor label ("Main Agent" or "Crew [name]").
+func (s *Server) SetActorName(name string) {
+	s.snapMu.Lock()
+	s.actorName = strings.TrimSpace(name)
+	s.snapMu.Unlock()
+}
+
+// ActorIdentity returns the configured actorID and human-readable actorName.
+func (s *Server) ActorIdentity() (string, string) {
+	s.snapMu.RLock()
+	id := s.actorID
+	name := s.actorName
+	s.snapMu.RUnlock()
+	if id == "" {
+		id = "main"
+	}
+	if name == "" {
+		if id == "main" {
+			name = "Main Agent"
+		} else {
+			name = id
+		}
+	}
+	return id, name
+}
+
 // SetReadOnly locks the MCP server into read-only review mode regardless of DB grants.
 func (s *Server) SetReadOnly(ro bool) {
 	s.snapMu.Lock()
@@ -198,6 +232,24 @@ func (s *Server) SetSnapshotContext(store *snapshot.Store, turnID, crewID string
 	s.snapshotTurn = strings.TrimSpace(turnID)
 	s.snapshotCrew = strings.TrimSpace(crewID)
 	s.snapMu.Unlock()
+}
+
+// SetTurnContext binds the active turn's context so child commands and approval checks
+// abort promptly when the user cancels a turn.
+func (s *Server) SetTurnContext(ctx context.Context) {
+	s.snapMu.Lock()
+	s.turnCtx = ctx
+	s.snapMu.Unlock()
+}
+
+func (s *Server) activeContext() context.Context {
+	s.snapMu.RLock()
+	ctx := s.turnCtx
+	s.snapMu.RUnlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
 }
 
 func (s *Server) captureSnapshotBefore(canonPath string) {
@@ -1419,6 +1471,7 @@ func runAutoVerifyCmd(dir, label, bin string, args ...string) string {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = dir
+	cmd.WaitDelay = 1500 * time.Millisecond
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		detail := strings.TrimSpace(string(out))
@@ -1823,10 +1876,11 @@ func leadingWhitespace(s string) string {
 }
 
 func (s *Server) execRunCommand(m *mutation) (string, bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(s.activeContext(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", "-c", m.command)
 	cmd.Dir = s.workspace()
+	cmd.WaitDelay = 2 * time.Second
 	out, err := cmd.CombinedOutput()
 	output := string(out)
 	if len(output) > 16384 {

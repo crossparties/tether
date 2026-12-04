@@ -1,10 +1,44 @@
 package safety
 
 import (
+	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/crossparties/tether/internal/mount"
+)
+
+const maxContentScanBytes = 256 * 1024
+
+var (
+	// Gate 1: shell/batch/interpreter script extensions that escalate on write.
+	// Note: .ts and .js are intentionally excluded from unconditional extension escalation
+	// so normal TypeScript/JavaScript source code edits (e.g. src/api.ts) remain routine,
+	// while still escalating if they carry a shebang (#!) or fail Gate 2 content checks.
+	executableWriteExtensions = map[string]bool{
+		".sh":   true,
+		".bash": true,
+		".zsh":  true,
+		".fish": true,
+		".ps1":  true,
+		".bat":  true,
+		".cmd":  true,
+		".py":   true,
+		".rb":   true,
+		".pl":   true,
+		".mjs":  true,
+		".cjs":  true,
+	}
+
+	// Gate 2: pre-compiled package-level credential & exfiltration heuristics.
+	reAWSAccessKey  = regexp.MustCompile(`AKIA[0-9A-Z]{16}`)
+	reGitHubToken   = regexp.MustCompile(`(?:ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,})`)
+	reOpenAISecret  = regexp.MustCompile(`sk-[A-Za-z0-9]{20,}`)
+	reSlackToken    = regexp.MustCompile(`xox[baprs]-[A-Za-z0-9-]{10,}`)
+	rePEMPrivateKey = regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`)
+	reGenericSecret = regexp.MustCompile(`(?i)(password|passwd|secret|token|api[_-]?key|access[_-]?key)\s*[:=]\s*["'][^"'\r\n]{8,}["']`)
+	reCredentialURL = regexp.MustCompile(`(?i)https?://([^\s/"'<>?]+)(?:/[^\s?"'<>]*)?\?(?:[^\s"'<>]*&)?(password|passwd|secret|token|api[_-]?key|access[_-]?key)=[^&\s"'<>]+`)
 )
 
 // RiskLevel classifies whether an agent tool invocation can auto-run or requires explicit human approval.
@@ -201,10 +235,12 @@ func IsPlanArtifactTarget(target, workspaceRoot string) bool {
 	return !isDependencyManifest(d.RelPath)
 }
 
-// IsRoutineWorkspaceEdit reports whether toolName + target represents a routine,
+// IsRoutineWorkspaceEdit reports whether toolName + target + content represents a routine,
 // recoverable workspace file edit (not outside workspace, not symlink-escaped,
-// not sensitive, not ignored/ro/guarded, and not a dependency manifest/lockfile).
-func IsRoutineWorkspaceEdit(toolName, target, workspaceRoot string) (bool, string) {
+// not sensitive, not ignored/ro/guarded, not a dependency manifest/lockfile,
+// not an executable script mutation, and free of credential/exfiltration payloads).
+// When it returns false, the returned reason explains why interactive approval is required.
+func IsRoutineWorkspaceEdit(toolName, target, content, workspaceRoot string) (bool, string) {
 	switch strings.ToLower(strings.TrimSpace(toolName)) {
 	case "write", "write_file", "write_to_file", "edit", "edit_file",
 		"replace_file_content", "multi_replace_file_content",
@@ -212,20 +248,139 @@ func IsRoutineWorkspaceEdit(toolName, target, workspaceRoot string) (bool, strin
 	default:
 		return false, ""
 	}
-	if strings.TrimSpace(target) == "" || isDependencyManifest(target) {
+	if strings.TrimSpace(target) == "" {
 		return false, ""
+	}
+	if isDependencyManifest(target) {
+		return false, "Perubahan file dependensi kritis (" + strings.TrimSpace(target) + ") memerlukan persetujuan"
 	}
 	d := mount.NewEngine(workspaceRoot).AuthorizePath(target, mount.OpWrite, "code")
-	if !d.Allowed || d.IsDir || d.AccessMode == mount.AccessGuarded || isDependencyManifest(d.RelPath) {
-		return false, ""
+	if !d.Allowed || d.IsDir {
+		return false, d.Reason
 	}
+	if d.AccessMode == mount.AccessGuarded {
+		return false, "File guarded (" + d.RelPath + ") memerlukan persetujuan"
+	}
+	if isDependencyManifest(d.RelPath) {
+		return false, "Perubahan file dependensi kritis (" + d.RelPath + ") memerlukan persetujuan"
+	}
+
+	// Gate 1: Executable script extension or shebang (#!), unless target already exists
+	// in workspace and its content is completely unchanged.
+	ext := strings.ToLower(filepath.Ext(d.RelPath))
+	hasShebang := strings.HasPrefix(strings.TrimLeft(content, "\xef\xbb\xbf"), "#!")
+	if executableWriteExtensions[ext] || hasShebang {
+		if !isUnchangedExistingFile(d.CanonicalPath, content) {
+			return false, "Write ke file executable (" + d.RelPath + ") memerlukan persetujuan"
+		}
+	}
+
+	// Gate 2: Content heuristic on the first 256 KiB.
+	if reason := inspectWriteContent(d.RelPath, content); reason != "" {
+		return false, reason
+	}
+
 	return true, "Routine workspace edit (" + d.RelPath + ") auto-approved (undoable via /undo)"
+}
+
+func isUnchangedExistingFile(canonicalPath, newContent string) bool {
+	if canonicalPath == "" || newContent == "" {
+		return false
+	}
+	info, err := os.Stat(canonicalPath)
+	if err != nil || info.IsDir() || info.Size() != int64(len(newContent)) {
+		return false
+	}
+	existing, err := os.ReadFile(canonicalPath)
+	if err != nil {
+		return false
+	}
+	return string(existing) == newContent
+}
+
+func inspectWriteContent(relPath, content string) string {
+	if content == "" {
+		return ""
+	}
+	scan := content
+	if len(scan) > maxContentScanBytes {
+		scan = scan[:maxContentScanBytes]
+	}
+
+	switch {
+	case reAWSAccessKey.MatchString(scan):
+		return "Konten mengandung pola credential (AWS access key) — persetujuan diperlukan"
+	case reGitHubToken.MatchString(scan):
+		return "Konten mengandung pola credential (GitHub token) — persetujuan diperlukan"
+	case reOpenAISecret.MatchString(scan):
+		return "Konten mengandung pola credential (API secret key) — persetujuan diperlukan"
+	case reSlackToken.MatchString(scan):
+		return "Konten mengandung pola credential (Slack token) — persetujuan diperlukan"
+	case rePEMPrivateKey.MatchString(scan):
+		return "Konten mengandung pola credential (private key) — persetujuan diperlukan"
+	}
+
+	if matches := reCredentialURL.FindAllStringSubmatch(scan, 8); len(matches) > 0 {
+		for _, m := range matches {
+			if len(m) >= 2 && !isLoopbackHost(m[1]) {
+				return "Konten mengandung URL berpotensi eksfiltrasi credential (" + m[1] + ") — persetujuan diperlukan"
+			}
+		}
+	}
+
+	// Generic password/secret/token literal assignment: exempt test/fixture/doc paths
+	// to avoid prompt fatigue while catching production config/code leaks (e.g. config/app.yaml).
+	if !isGenericSecretExemptPath(relPath) && reGenericSecret.MatchString(scan) {
+		return "Konten mengandung pola credential (hardcoded secret/password) — persetujuan diperlukan"
+	}
+
+	return ""
+}
+
+func isLoopbackHost(hostPort string) bool {
+	h := strings.ToLower(strings.TrimSpace(hostPort))
+	if at := strings.LastIndexByte(h, '@'); at >= 0 {
+		h = h[at+1:]
+	}
+	if strings.HasPrefix(h, "[") {
+		if end := strings.IndexByte(h, ']'); end > 0 {
+			h = h[1:end]
+		}
+	} else if colon := strings.IndexByte(h, ':'); colon >= 0 {
+		h = h[:colon]
+	}
+	return h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "0.0.0.0"
+}
+
+func isGenericSecretExemptPath(relPath string) bool {
+	slash := strings.ToLower(filepath.ToSlash(strings.TrimSpace(relPath)))
+	base := filepath.Base(slash)
+	if strings.HasSuffix(base, ".md") ||
+		strings.HasSuffix(base, "_test.go") ||
+		strings.HasSuffix(base, ".test.ts") ||
+		strings.HasSuffix(base, ".spec.ts") ||
+		strings.HasSuffix(base, ".test.js") ||
+		strings.HasSuffix(base, ".spec.js") {
+		return true
+	}
+	for _, seg := range strings.Split(slash, "/") {
+		switch seg {
+		case "test", "tests", "__tests__", "fixtures", "testdata", "docs":
+			return true
+		}
+	}
+	return false
 }
 
 // IsNonCriticalTool reports whether a tool invocation is non-critical in the active
 // governance mode ("code", "plan", or "review") and safe to execute in one step
 // without interrupting the user for interactive approval.
-func IsNonCriticalTool(mode, toolName, target, command, workspaceRoot string) (bool, string) {
+// Optional extra[0] supplies the write content payload for Gate 1 & Gate 2 inspection.
+func IsNonCriticalTool(mode, toolName, target, command, workspaceRoot string, extra ...string) (bool, string) {
+	var content string
+	if len(extra) > 0 {
+		content = extra[0]
+	}
 	normMode := strings.ToLower(strings.TrimSpace(mode))
 	if normMode == "" {
 		normMode = "code"
@@ -291,7 +446,7 @@ func IsNonCriticalTool(mode, toolName, target, command, workspaceRoot string) (b
 			}
 			return true, "Plan artifact write (" + target + ") auto-approved in PLAN mode"
 		default: // "code"
-			return IsRoutineWorkspaceEdit(normTool, target, workspaceRoot)
+			return IsRoutineWorkspaceEdit(normTool, target, content, workspaceRoot)
 		}
 
 	default:

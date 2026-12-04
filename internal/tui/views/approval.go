@@ -41,16 +41,25 @@ func ApprovalOptionLabel(choice ApprovalOptionIndex, scopeHint string) string {
 	return ApprovalOptionLabels[choice]
 }
 
+// ApprovalQueueSummary describes one pending item in a multi-approval queue.
+type ApprovalQueueSummary struct {
+	AgentName  string
+	ActionType string
+	Target     string
+	Active     bool
+}
+
 // ApprovalModalProps holds the state required to render the inline permission prompt.
 type ApprovalModalProps struct {
 	ProposalID     int64
-	AgentName      string   // e.g. "Worker-2 (Refactor)"
-	ActionType     string   // e.g. "edit_file" or "run_command"
-	Target         string   // e.g. "src/auth/jwt.go" or "git push"
-	ScopeHint      string   // Optional standing grant description
-	MainEvaluation string   // Optional safety/risk evaluation reason
-	DiffLines      []string // Unified +/- diff or command preview lines
-	SelectedOption int      // 0..5 corresponding to ApprovalOptionLabels
+	AgentName      string                 // e.g. "Worker-2 (Refactor)" or "Crew [api]"
+	ActionType     string                 // e.g. "edit_file" or "run_command"
+	Target         string                 // e.g. "src/auth/jwt.go" or "git push"
+	ScopeHint      string                 // Optional standing grant description
+	MainEvaluation string                 // Optional safety/risk evaluation reason
+	DiffLines      []string               // Unified +/- diff or command preview lines
+	SelectedOption int                    // 0..5 corresponding to ApprovalOptionLabels
+	Queue          []ApprovalQueueSummary // All pending approvals when len(Queue) > 1
 	Width          int
 	MaxDiffLines   int
 }
@@ -96,9 +105,38 @@ func RenderApprovalModal(props ApprovalModalProps) []string {
 	}
 
 	// 1. Minimal header label + thin horizontal rule
-	catTrunc := truncateCols(category, max(4, width/3))
+	headerLabel := category
+	if agent := strings.TrimSpace(props.AgentName); agent != "" {
+		headerLabel = category + " · " + agent
+	}
+	if len(props.Queue) > 1 {
+		headerLabel = fmt.Sprintf("%s (%d Pending Approvals)", headerLabel, len(props.Queue))
+	}
+	catTrunc := truncateCols(headerLabel, max(8, width*2/3))
 	rem := max(0, width-ui.VisibleLen(catTrunc)-4)
 	addLine("  " + boldFgHex(HexContextIdent, catTrunc) + " " + fgHex(HexMutedMeta, strings.Repeat("─", rem)))
+
+	// 1b. When multiple approvals are queued at once, display the full pending list
+	// with keyboard cycle/batch shortcuts (`[`/`]` cycle, `0` approve all once).
+	if len(props.Queue) > 1 {
+		for i, q := range props.Queue {
+			qAgent := strings.TrimSpace(q.AgentName)
+			if qAgent == "" {
+				qAgent = "Main Agent"
+			}
+			qTarget := strings.TrimSpace(q.Target)
+			if qTarget == "" {
+				qTarget = "(workspace)"
+			}
+			lineText := truncateCols(fmt.Sprintf("[%d/%d] %s · %s (%s)", i+1, len(props.Queue), q.ActionType, qTarget, qAgent), max(12, contentWidth-2))
+			if q.Active {
+				addLine("  " + boldFgHex(HexSubAgentAccent, "▸ "+lineText))
+			} else {
+				addLine("    " + fgHex(HexMutedMeta, lineText))
+			}
+		}
+		addLine("  " + dimFgHex(HexMutedMeta, truncateCols("Batch shortcuts: [ / ] switch item · 0 approve all once", contentWidth)))
+	}
 
 	// 2. Request target & subtle evaluation context
 	addLine("  " + fgHex(HexMutedMeta, "Requesting permission for: ") + boldFgHex(HexTextPrimary, truncateCols(target, max(8, contentWidth-27))))

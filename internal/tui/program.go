@@ -232,7 +232,14 @@ func RunTUI(ctx context.Context, in *os.File, out io.Writer, workspace, mode, br
 
 	var activeMu sync.Mutex
 	var activeCancels []context.CancelFunc
+	var approvalDoneMu sync.Mutex
+	approvalDone := make(chan struct{})
 	cancelActive := func() int {
+		approvalDoneMu.Lock()
+		close(approvalDone)
+		approvalDone = make(chan struct{})
+		approvalDoneMu.Unlock()
+
 		activeMu.Lock()
 		cancels := activeCancels
 		activeCancels = nil
@@ -271,7 +278,10 @@ func RunTUI(ctx context.Context, in *os.File, out io.Writer, workspace, mode, br
 
 	if m.Bridge != nil && m.Bridge.BindApproval != nil {
 		m.Bridge.BindApproval(func(req ApprovalRequest) int {
-			return int(SendApprovalGate(msgCh, req))
+			approvalDoneMu.Lock()
+			abortCh := approvalDone
+			approvalDoneMu.Unlock()
+			return int(SendApprovalGateWithContext(ctx, abortCh, msgCh, req))
 		})
 	}
 	go func() {
@@ -389,12 +399,15 @@ func RunTUI(ctx context.Context, in *os.File, out io.Writer, workspace, mode, br
 					} else {
 						ans, runErr = m.Bridge.RunPrompt(turnCtx, p, lw)
 					}
-					msgCh <- AgentTurnDoneMsg{
+					select {
+					case msgCh <- AgentTurnDoneMsg{
 						WorkerID: "main",
 						Prompt:   p,
 						Answer:   ans,
 						Err:      runErr,
 						Elapsed:  time.Since(start),
+					}:
+					case <-ctx.Done():
 					}
 				}(prompt)
 			}
@@ -412,11 +425,14 @@ func RunTUI(ctx context.Context, in *os.File, out io.Writer, workspace, mode, br
 					defer btwCancel()
 					start := time.Now()
 					ans, btwErr := m.Bridge.RunSideChat(btwCtx, q)
-					msgCh <- SideChatDoneMsg{
+					select {
+					case msgCh <- SideChatDoneMsg{
 						Question: q,
 						Answer:   ans,
 						Err:      btwErr,
 						Elapsed:  time.Since(start),
+					}:
+					case <-ctx.Done():
 					}
 				}(question)
 			}
@@ -433,10 +449,13 @@ func RunTUI(ctx context.Context, in *os.File, out io.Writer, workspace, mode, br
 					defer compactCancel()
 					start := time.Now()
 					res, cerr := m.Bridge.Compact(compactCtx)
-					msgCh <- CompactDoneMsg{
+					select {
+					case msgCh <- CompactDoneMsg{
 						Result:  res,
 						Err:     cerr,
 						Elapsed: time.Since(start),
+					}:
+					case <-ctx.Done():
 					}
 				}()
 			}
@@ -454,12 +473,15 @@ func RunTUI(ctx context.Context, in *os.File, out io.Writer, workspace, mode, br
 					defer execCancel()
 					start := time.Now()
 					res, execErr := m.Bridge.ExecuteCommand(execCtx, c)
-					msgCh <- AgentTurnDoneMsg{
+					select {
+					case msgCh <- AgentTurnDoneMsg{
 						WorkerID: "exec",
 						Prompt:   "/exec " + c,
 						Answer:   res,
 						Err:      execErr,
 						Elapsed:  time.Since(start),
+					}:
+					case <-ctx.Done():
 					}
 				}(cmdStr)
 			}
@@ -471,13 +493,41 @@ func RunTUI(ctx context.Context, in *os.File, out io.Writer, workspace, mode, br
 }
 
 // SendApprovalGate routes a high-risk tool/command decision into the running TUI loop
-// and blocks the worker goroutine until the user chooses one of the 4 arrow options.
+// and blocks the worker goroutine until the user chooses one of the 6 options.
 func SendApprovalGate(msgCh chan<- any, req ApprovalRequest) views.ApprovalOptionIndex {
+	return SendApprovalGateWithContext(context.Background(), nil, msgCh, req)
+}
+
+// SendApprovalGateWithContext routes an approval decision into the TUI loop while honoring
+// TUI shutdown (ctx.Done()), active-turn abort (abortCh), and a 15-minute safety timeout.
+func SendApprovalGateWithContext(ctx context.Context, abortCh <-chan struct{}, msgCh chan<- any, req ApprovalRequest) views.ApprovalOptionIndex {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	replyCh := make(chan int, 1)
-	msgCh <- ApprovalGateMsg{
+	msg := ApprovalGateMsg{
 		Request: req,
 		ReplyCh: replyCh,
 	}
-	choice := <-replyCh
-	return views.ApprovalOptionIndex(choice)
+	select {
+	case msgCh <- msg:
+	case <-abortCh:
+		return views.ApprovalAbortTask
+	case <-ctx.Done():
+		return views.ApprovalAbortTask
+	}
+
+	timer := time.NewTimer(15 * time.Minute)
+	defer timer.Stop()
+
+	select {
+	case choice := <-replyCh:
+		return views.ApprovalOptionIndex(choice)
+	case <-abortCh:
+		return views.ApprovalAbortTask
+	case <-ctx.Done():
+		return views.ApprovalAbortTask
+	case <-timer.C:
+		return views.ApprovalRejectAction
+	}
 }

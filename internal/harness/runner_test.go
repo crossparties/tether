@@ -247,8 +247,8 @@ func TestMaxStepsResolution(t *testing.T) {
 	defer e.Close()
 
 	def := ResolveConfig(e, Config{})
-	if def.MaxSteps != 80 {
-		t.Fatalf("default MaxSteps = %d, want 80", def.MaxSteps)
+	if def.MaxSteps != 0 {
+		t.Fatalf("default MaxSteps = %d, want 0 (unlimited)", def.MaxSteps)
 	}
 
 	if err := e.SetProjectSetting("max_steps", "150"); err != nil {
@@ -267,8 +267,8 @@ func TestMaxStepsResolution(t *testing.T) {
 
 	// Garbage in the setting must not brick the runner.
 	_ = e.SetProjectSetting("max_steps", "not-a-number")
-	if got := ResolveConfig(e, Config{}); got.MaxSteps != 80 {
-		t.Fatalf("invalid setting should fall back to 80, got MaxSteps=%d", got.MaxSteps)
+	if got := ResolveConfig(e, Config{}); got.MaxSteps != 0 {
+		t.Fatalf("invalid setting should fall back to 0 (unlimited), got MaxSteps=%d", got.MaxSteps)
 	}
 }
 

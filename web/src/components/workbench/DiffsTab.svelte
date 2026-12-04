@@ -180,6 +180,16 @@
   </div>
 </div>
 
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === 'Escape' && conflictModal) {
+      e.preventDefault();
+      e.stopPropagation();
+      conflictModal = null;
+    }
+  }}
+/>
+
 {#if conflictModal}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="backdrop" onclick={() => (conflictModal = null)} onkeydown={(e) => e.key === 'Escape' && (conflictModal = null)}>

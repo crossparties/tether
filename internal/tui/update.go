@@ -221,10 +221,15 @@ func (m Model) Update(msg any) Model {
 		return m
 
 	case ApprovalGateMsg:
+		if m.Approval != nil {
+			m.approvalQueue = append(m.approvalQueue, ev)
+			return m
+		}
 		req := ev.Request
 		req.SelectedOption = 0
 		m.Approval = &req
 		m.approvalReplyCh = ev.ReplyCh
+		m.StreamScroll = 0
 		for i := range m.Workers {
 			if m.Workers[i].State == WorkerActive {
 				m.Workers[i].State = WorkerWait
@@ -311,6 +316,12 @@ func (m Model) handleKey(k KeyMsg) Model {
 			return m.confirmApprovalOption(views.ApprovalAbortTask)
 		case KeyRune:
 			switch k.Rune {
+			case '0':
+				return m.approveAllPendingGates(views.ApprovalApproveAndRun)
+			case ']':
+				return m.cycleApprovalQueue(1)
+			case '[':
+				return m.cycleApprovalQueue(-1)
 			case '1', 'y', 'Y':
 				return m.confirmApprovalOption(views.ApprovalApproveAndRun)
 			case '2', 'a', 'A':
@@ -472,6 +483,16 @@ func (m *Model) resolveApprovalGate(optionIdx int) {
 		default:
 		}
 		m.approvalReplyCh = nil
+	}
+	if len(m.approvalQueue) > 0 {
+		next := m.approvalQueue[0]
+		m.approvalQueue = m.approvalQueue[1:]
+		req := next.Request
+		req.SelectedOption = 0
+		m.Approval = &req
+		m.approvalReplyCh = next.ReplyCh
+		m.StreamScroll = 0
+		return
 	}
 	for i := range m.Workers {
 		if m.Workers[i].State == WorkerWait {
@@ -1188,8 +1209,8 @@ func (m Model) confirmApprovalOption(choice views.ApprovalOptionIndex) Model {
 			Summary: "> " + label,
 			Body:    []string{"> " + label},
 		})
-		m.resolveApprovalGate(int(choice))
 		m.Approval = nil
+		m.resolveApprovalGate(int(choice))
 	case views.ApprovalViewFullDiff:
 		m.Inspector = InspectorState{
 			Active:       true,
@@ -1204,8 +1225,8 @@ func (m Model) confirmApprovalOption(choice views.ApprovalOptionIndex) Model {
 			Summary: "> " + label,
 			Body:    []string{"> " + label},
 		})
-		m.resolveApprovalGate(int(views.ApprovalRejectAction))
 		m.Approval = nil
+		m.resolveApprovalGate(int(views.ApprovalRejectAction))
 	case views.ApprovalAbortTask:
 		m.Stream = append(m.Stream, StreamEntry{
 			Kind:    StreamSystemNotice,
@@ -1213,9 +1234,41 @@ func (m Model) confirmApprovalOption(choice views.ApprovalOptionIndex) Model {
 			Summary: "> " + label,
 			Body:    []string{"> " + label},
 		})
-		m.resolveApprovalGate(int(views.ApprovalAbortTask))
-		m.Approval = nil
 		m.cancelActiveWorkers()
+	}
+	return m
+}
+
+func (m Model) cycleApprovalQueue(dir int) Model {
+	if m.Approval == nil || len(m.approvalQueue) == 0 {
+		return m
+	}
+	cur := ApprovalGateMsg{
+		Request: *m.Approval,
+		ReplyCh: m.approvalReplyCh,
+	}
+	if dir >= 0 {
+		next := m.approvalQueue[0]
+		m.approvalQueue = append(m.approvalQueue[1:], cur)
+		req := next.Request
+		req.SelectedOption = 0
+		m.Approval = &req
+		m.approvalReplyCh = next.ReplyCh
+	} else {
+		lastIdx := len(m.approvalQueue) - 1
+		next := m.approvalQueue[lastIdx]
+		m.approvalQueue = append([]ApprovalGateMsg{cur}, m.approvalQueue[:lastIdx]...)
+		req := next.Request
+		req.SelectedOption = 0
+		m.Approval = &req
+		m.approvalReplyCh = next.ReplyCh
+	}
+	return m
+}
+
+func (m Model) approveAllPendingGates(choice views.ApprovalOptionIndex) Model {
+	for m.Approval != nil {
+		m = m.confirmApprovalOption(choice)
 	}
 	return m
 }
@@ -1439,6 +1492,24 @@ func nonEmpty(a, fallback string) string {
 }
 
 func (m *Model) cancelActiveWorkers() {
+	if m.approvalReplyCh != nil {
+		select {
+		case m.approvalReplyCh <- int(views.ApprovalAbortTask):
+		default:
+		}
+		m.approvalReplyCh = nil
+	}
+	for _, q := range m.approvalQueue {
+		if q.ReplyCh != nil {
+			select {
+			case q.ReplyCh <- int(views.ApprovalAbortTask):
+			default:
+			}
+		}
+	}
+	m.approvalQueue = nil
+	m.Approval = nil
+
 	m.flushReasoning(time.Now())
 	m.ReasoningBuf = ""
 	m.LiveStatus = ""

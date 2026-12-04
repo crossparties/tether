@@ -113,6 +113,30 @@ func (r *Runner) ShouldCondense(messages []chatMessage) (bool, string) {
 	return false, ""
 }
 
+// ShouldCondenseMidTurn checks whether an active multi-step turn needs mid-turn
+// condensation. Unlike between-turn ShouldCondense, it avoids wiping out an active
+// investigation every 40 raw tool messages (~10 steps) when token pressure is still low.
+func (r *Runner) ShouldCondenseMidTurn(messages []chatMessage) (bool, string) {
+	if len(messages) <= 2 {
+		return false, ""
+	}
+	cc := r.condenserConfig()
+	estTokens := EstimateMessagesTokens(messages)
+	tokLimit := int(float64(cc.ContextWindowTokens) * cc.ThresholdRatio)
+	eventCount := len(messages)
+	if messages[0].Role == "system" {
+		eventCount--
+	}
+	if tokLimit > 0 && estTokens >= tokLimit {
+		return true, fmt.Sprintf("estimated_tokens=%d >= %.2f*%d (%d)", estTokens, cc.ThresholdRatio, cc.ContextWindowTokens, tokLimit)
+	}
+	midTurnMaxEvents := max(cc.MaxEvents*3, 120)
+	if cc.MaxEvents > 0 && eventCount >= midTurnMaxEvents {
+		return true, fmt.Sprintf("event_count=%d >= mid_turn_max_events=%d", eventCount, midTurnMaxEvents)
+	}
+	return false, ""
+}
+
 // CondenseHistory summarizes older conversation events into the 5 mandatory
 // slots (using usage_id: "condenser"), persists the condensation event BEFORE
 // mutating state, and atomically replaces the condensed span while keeping
@@ -146,10 +170,18 @@ func (r *Runner) condenseMessages(ctx context.Context, messages []chatMessage, f
 			return messages, CondenseResult{}, nil
 		}
 		reason = why
+	} else if ok, why := r.ShouldCondense(messages); ok {
+		reason = why
+	} else if ok, why := r.ShouldCondenseMidTurn(messages); ok {
+		reason = why
 	}
 
 	cc := r.condenserConfig()
-	splitIdx := findSafeCondenseSplit(messages, cc.KeepTailMessages)
+	keepTail := cc.KeepTailMessages
+	if len(messages) > 20 && keepTail < 12 {
+		keepTail = 12
+	}
+	splitIdx := findSafeCondenseSplit(messages, keepTail)
 	if splitIdx <= 1 || (splitIdx == 2 && isEpisodicSummaryMsg(messages[1])) {
 		return messages, CondenseResult{}, nil
 	}
@@ -159,6 +191,26 @@ func (r *Runner) condenseMessages(ctx context.Context, messages []chatMessage, f
 	tailSpan := messages[splitIdx:]
 
 	summary := r.summarizeSpanWithCondenser(ctx, oldSpan)
+
+	// If tailSpan has no user message (mid-turn condensation), preserve the latest
+	// non-summary user prompt inside the summary header so the agent never loses the active goal.
+	tailHasUser := false
+	for _, m := range tailSpan {
+		if m.Role == "user" && !isEpisodicSummaryMsg(m) {
+			tailHasUser = true
+			break
+		}
+	}
+	var activeGoalHeader string
+	if !tailHasUser {
+		for i := len(oldSpan) - 1; i >= 0; i-- {
+			if oldSpan[i].Role == "user" && !isEpisodicSummaryMsg(oldSpan[i]) && strings.TrimSpace(oldSpan[i].Content) != "" {
+				activeGoalHeader = "Active User Request (still in progress — complete this and answer the user):\n" +
+					clipTextRunes(strings.TrimSpace(oldSpan[i].Content), 500) + "\n\n"
+				break
+			}
+		}
+	}
 
 	// Persist condensation event to session.db BEFORE atomically replacing active span.
 	r.mu.RLock()
@@ -187,7 +239,7 @@ func (r *Runner) condenseMessages(ctx context.Context, messages []chatMessage, f
 
 	summaryMsg := chatMessage{
 		Role:    "user",
-		Content: "[Episodic Condensation Summary]\n" + summary,
+		Content: "[Episodic Condensation Summary]\n" + activeGoalHeader + summary,
 	}
 	out := make([]chatMessage, 0, 2+len(tailSpan))
 	out = append(out, head, summaryMsg)
@@ -279,12 +331,22 @@ func (r *Runner) summarizeSpanWithCondenser(ctx context.Context, oldSpan []chatM
 	var transcript strings.Builder
 	for _, m := range oldSpan {
 		content := clipTextRunes(strings.TrimSpace(m.Content), 600)
-		if content == "" && len(m.ToolCalls) > 0 {
-			var names []string
+		if len(m.ToolCalls) > 0 {
+			var callsDesc []string
 			for _, tc := range m.ToolCalls {
-				names = append(names, tc.Function.Name)
+				args := clipTextRunes(strings.TrimSpace(tc.Function.Arguments), 160)
+				if args != "" && args != "{}" {
+					callsDesc = append(callsDesc, fmt.Sprintf("%s(%s)", tc.Function.Name, args))
+				} else {
+					callsDesc = append(callsDesc, tc.Function.Name)
+				}
 			}
-			content = "tool_calls: " + strings.Join(names, ", ")
+			tcLine := "tool_calls: " + strings.Join(callsDesc, ", ")
+			if content == "" {
+				content = tcLine
+			} else {
+				content += "\n" + tcLine
+			}
 		}
 		fmt.Fprintf(&transcript, "[%s] %s\n", m.Role, content)
 	}

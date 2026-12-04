@@ -354,7 +354,7 @@ func (r *Runner) DefaultAutoApprovePolicy() func(mcp.Decision) bool {
 		if target == "" {
 			target = d.Label
 		}
-		ok, _ := safety.IsNonCriticalTool(mode, d.Tool, target, d.Command, workspace)
+		ok, _ := safety.IsNonCriticalTool(mode, d.Tool, target, d.Command, workspace, d.Content)
 		return ok
 	}
 }

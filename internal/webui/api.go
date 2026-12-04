@@ -350,6 +350,11 @@ func (s *Server) handleProjectGet(w http.ResponseWriter, _ *http.Request) {
 		resp["pinned_key_id"] = run.PinnedKeyID()
 		resp["thread_id"] = run.ThreadID()
 	}
+	s.turnMu.Lock()
+	resp["turn_active"] = s.activeTurnCancel != nil
+	resp["active_turn_id"] = s.activeTurnID
+	s.turnMu.Unlock()
+	resp["pending_approvals"] = s.listPendingApprovals()
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -516,14 +521,7 @@ func (s *Server) handleMountsList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m := eng.Mount()
-	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	idx := tetherctx.NewIndexer(eng.Workspace)
-	var files []tetherctx.FileEntry
-	if q != "" {
-		files = idx.FuzzyFilter(q, 200)
-	} else {
-		files, _ = idx.Scan()
-	}
+	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
 
 	leases, _ := m.ListActiveLeases()
 	leaseByPath := make(map[string]mount.LeaseInfo)
@@ -540,40 +538,114 @@ func (s *Server) handleMountsList(w http.ResponseWriter, r *http.Request) {
 		SizeHuman      string           `json:"size_human"`
 		AccessMode     mount.AccessMode `json:"access_mode"`
 		Source         string           `json:"source"`
+		MatchedPattern string           `json:"matched_pattern,omitempty"`
+		Reason         string           `json:"reason,omitempty"`
+		IsBuiltin      bool             `json:"is_builtin,omitempty"`
 		LeaseCrewID    string           `json:"lease_crew_id,omitempty"`
 		LeaseExpiresAt string           `json:"lease_expires_at,omitempty"`
 	}
 
-	items := make([]mountedFileView, 0, len(files))
-	for _, f := range files {
-		mode := mount.AccessRW
-		source := "default"
-		if ov, ok := m.GetMountedMode(f.RelPath); ok {
-			mode = ov
-			source = "manual"
-		} else if mount.IsPolicyConfigRel(f.RelPath) {
-			mode = mount.AccessGuarded
-			source = "builtin"
+	mountedItems := make([]mountedFileView, 0, 64)
+	unmountedItems := make([]mountedFileView, 0, 16)
+
+	absRoot := m.Workspace()
+	_ = filepath.WalkDir(absRoot, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
 		}
-		item := mountedFileView{
-			RelPath:    f.RelPath,
-			Ext:        f.Ext,
-			SizeBytes:  f.SizeBytes,
-			SizeHuman:  f.SizeHuman,
-			AccessMode: mode,
-			Source:     source,
+		if d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
-		if l, ok := leaseByPath[f.RelPath]; ok {
-			item.LeaseCrewID = l.CrewID
-			item.LeaseExpiresAt = l.ExpiresAt.Format(time.RFC3339)
+		name := d.Name()
+		if d.IsDir() {
+			if path != absRoot && (name == ".git" || name == ".tether" || name == ".ssh" || mount.IsDefaultSkipDirName(name)) {
+				return filepath.SkipDir
+			}
+			return nil
 		}
-		items = append(items, item)
-	}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		rel, rerr := filepath.Rel(absRoot, path)
+		if rerr != nil {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		if mount.IsInternalSubstrateRel(relSlash) {
+			return nil
+		}
+		if q != "" && !strings.Contains(strings.ToLower(relSlash), q) {
+			return nil
+		}
+
+		var sizeBytes int64
+		if fi, serr := d.Info(); serr == nil {
+			sizeBytes = fi.Size()
+		}
+		ext := strings.ToLower(filepath.Ext(name))
+		if ext == "" {
+			ext = name
+		}
+
+		dec := m.AuthorizePath(relSlash, mount.OpRead, "code")
+		if dec.Allowed && !dec.IsDir {
+			mode := dec.AccessMode
+			if mode == "" {
+				mode = mount.AccessRW
+			}
+			source := "default"
+			if _, ok := m.GetMountedMode(relSlash); ok {
+				source = "manual"
+			} else if mount.IsPolicyConfigRel(relSlash) {
+				mode = mount.AccessGuarded
+				source = "builtin"
+			}
+			item := mountedFileView{
+				RelPath:    relSlash,
+				Ext:        ext,
+				SizeBytes:  sizeBytes,
+				SizeHuman:  tetherctx.FormatByteSize(sizeBytes),
+				AccessMode: mode,
+				Source:     source,
+			}
+			if l, ok := leaseByPath[relSlash]; ok {
+				item.LeaseCrewID = l.CrewID
+				item.LeaseExpiresAt = l.ExpiresAt.Format(time.RFC3339)
+			}
+			mountedItems = append(mountedItems, item)
+			return nil
+		}
+
+		// File is on disk in the workspace but NOT mounted into the Tether project
+		// (invisible to AI Harness / RepoMap / FTS5 / MCP tools, visible in Web UI for manual mounting).
+		unmountSource := "tetherignore"
+		if dec.IsBuiltin {
+			unmountSource = "auto-secret"
+		} else if ov, ok := m.GetMountedMode(relSlash); ok && ov == mount.AccessIgnored {
+			unmountSource = "manual"
+		}
+		unmountedItems = append(unmountedItems, mountedFileView{
+			RelPath:        relSlash,
+			Ext:            ext,
+			SizeBytes:      sizeBytes,
+			SizeHuman:      tetherctx.FormatByteSize(sizeBytes),
+			AccessMode:     mount.AccessIgnored,
+			Source:         unmountSource,
+			MatchedPattern: dec.MatchedPattern,
+			Reason:         dec.Reason,
+			IsBuiltin:      dec.IsBuiltin,
+		})
+		return nil
+	})
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"workspace":        eng.Workspace,
 		"mode":             eng.GetMode(),
-		"files":            items,
+		"files":            mountedItems,
+		"unmounted_files":  unmountedItems,
 		"leases":           leases,
 		"builtin_patterns": mount.BuiltinSecretPatterns(),
 		"custom_rules":     m.CustomRules(),
@@ -603,14 +675,25 @@ func (s *Server) handleMountsModePatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "path escapes workspace")
 		return
 	}
-	if rRule, secret := mount.MatchesBuiltinSecret(relSlash); secret {
-		writeError(w, http.StatusForbidden, fmt.Sprintf("cannot override built-in protected path %q (%s)", relSlash, rRule.Pattern))
+	if mount.IsInternalSubstrateRel(relSlash) {
+		writeError(w, http.StatusForbidden, fmt.Sprintf("cannot override internal substrate path %q", relSlash))
 		return
+	}
+	if rRule, secret := mount.MatchesBuiltinSecret(relSlash); secret {
+		if req.AccessMode == mount.AccessRW {
+			writeError(w, http.StatusForbidden, fmt.Sprintf("cannot downgrade built-in secret path %q (%s) to unguarded rw; mount as guarded or ro instead", relSlash, rRule.Pattern))
+			return
+		}
 	}
 
 	if err := eng.Mount().SetMountedMode(relSlash, req.AccessMode, "manual"); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if req.AccessMode == mount.AccessIgnored {
+		_, _ = eng.ReconcileKB(func(p string) bool {
+			return !eng.Mount().AuthorizePath(p, mount.OpRead, "code").Allowed
+		})
 	}
 	s.hub.Publish("mount.updated", map[string]any{
 		"path":        relSlash,
@@ -1068,11 +1151,26 @@ func (s *Server) handleChatBtwPin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func (s *Server) handleChatApprovalsList(w http.ResponseWriter, _ *http.Request) {
+	s.turnMu.Lock()
+	turnActive := s.activeTurnCancel != nil
+	turnID := s.activeTurnID
+	s.turnMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"turn_active":       turnActive,
+		"active_turn_id":    turnID,
+		"pending_approvals": s.listPendingApprovals(),
+	})
+}
+
 func (s *Server) handleChatApproval(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		ID      string `json:"id"`
-		Verdict string `json:"verdict"`
-		Reason  string `json:"reason"`
+		ID      string   `json:"id"`
+		IDs     []string `json:"ids"`
+		All     bool     `json:"all"`
+		ActorID string   `json:"actor_id"`
+		Verdict string   `json:"verdict"`
+		Reason  string   `json:"reason"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -1096,39 +1194,70 @@ func (s *Server) handleChatApproval(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.approvalMu.Lock()
-	var target *pendingApproval
+	var targets []*pendingApproval
 	id := strings.TrimSpace(req.ID)
-	if id != "" {
-		target = s.pendingApprovals[id]
+	actorFilter := strings.TrimSpace(req.ActorID)
+
+	if req.All || (actorFilter != "" && id == "" && len(req.IDs) == 0) {
+		for _, item := range s.pendingApprovals {
+			if actorFilter != "" && !strings.EqualFold(item.ActorID, actorFilter) {
+				continue
+			}
+			targets = append(targets, item)
+		}
+		sort.Slice(targets, func(i, j int) bool {
+			return targets[i].ID < targets[j].ID
+		})
+	} else if len(req.IDs) > 0 {
+		for _, rawID := range req.IDs {
+			cleanID := strings.TrimSpace(rawID)
+			if cleanID == "" {
+				continue
+			}
+			if item, ok := s.pendingApprovals[cleanID]; ok {
+				targets = append(targets, item)
+			}
+		}
+	} else if id != "" {
+		if item, ok := s.pendingApprovals[id]; ok {
+			targets = append(targets, item)
+		}
 	} else if len(s.pendingApprovals) == 1 {
 		for _, item := range s.pendingApprovals {
-			target = item
-			id = item.ID
+			targets = append(targets, item)
 		}
 	}
-	if target != nil {
-		delete(s.pendingApprovals, id)
+
+	for _, t := range targets {
+		delete(s.pendingApprovals, t.ID)
 	}
 	s.approvalMu.Unlock()
 
-	if target == nil {
+	if len(targets) == 0 {
 		writeError(w, http.StatusNotFound, "pending approval request not found")
 		return
 	}
 
-	select {
-	case target.replyCh <- approvalReply{verdict: v, reason: strings.TrimSpace(req.Reason), ok: true}:
-	default:
+	resolvedIDs := make([]string, 0, len(targets))
+	cleanReason := strings.TrimSpace(req.Reason)
+	for _, target := range targets {
+		resolvedIDs = append(resolvedIDs, target.ID)
+		select {
+		case target.replyCh <- approvalReply{verdict: v, reason: cleanReason, ok: true}:
+		default:
+		}
+		s.hub.Publish("approval.resolved", map[string]any{
+			"id":      target.ID,
+			"verdict": verdictStr,
+			"reason":  cleanReason,
+		})
 	}
 
-	s.hub.Publish("approval.resolved", map[string]any{
-		"id":      id,
-		"verdict": verdictStr,
-		"reason":  strings.TrimSpace(req.Reason),
-	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
-		"id":      id,
+		"id":      resolvedIDs[0],
+		"ids":     resolvedIDs,
+		"count":   len(resolvedIDs),
 		"verdict": verdictStr,
 	})
 }
@@ -2604,6 +2733,13 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 		if err := eng.SetProjectSetting(key, v); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
+		}
+		if key == "max_steps" && run != nil {
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+				run.SetMaxSteps(n)
+			} else {
+				run.SetMaxSteps(0)
+			}
 		}
 	}
 

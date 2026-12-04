@@ -273,6 +273,7 @@ type Model struct {
 	// Two-Tiered Approval Modal & Scrollable Inspector
 	Approval        *ApprovalRequest
 	approvalReplyCh chan int
+	approvalQueue   []ApprovalGateMsg
 	LastApprovalRes string
 	Inspector       InspectorState
 	Quitting        bool

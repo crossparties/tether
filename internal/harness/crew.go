@@ -246,6 +246,7 @@ func (r *Runner) CreateCrew(ctx context.Context, req CrewCreateRequest) (CrewCre
 
 	crewMCP := mcp.NewServer(r.engine)
 	crewMCP.SetActorID(crewID)
+	crewMCP.SetActorName(fmt.Sprintf("Crew [%s]", name))
 	crewHooks := hooks.NewHandler(r.engine)
 	crewHooks.SetActorID(crewID)
 	if readOnly {
@@ -647,11 +648,11 @@ func (r *Runner) crewAutoApprovePolicy(readOnly, delegateCritical bool) func(mcp
 			if mode == "plan" {
 				return safety.IsPlanArtifactTarget(target, ws)
 			}
-			ok, _ := safety.IsRoutineWorkspaceEdit(d.Tool, target, ws)
+			ok, _ := safety.IsRoutineWorkspaceEdit(d.Tool, target, d.Content, ws)
 			return ok
 		}
 
-		ok, _ := safety.IsNonCriticalTool(mode, d.Tool, target, d.Command, ws)
+		ok, _ := safety.IsNonCriticalTool(mode, d.Tool, target, d.Command, ws, d.Content)
 		return ok
 	}
 }

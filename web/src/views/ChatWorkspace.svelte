@@ -50,6 +50,12 @@
   }
 
   function onComposerKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape' && mentionQuery !== null) {
+      e.preventDefault();
+      e.stopPropagation();
+      mentionQuery = null;
+      return;
+    }
     if (mentionQuery !== null && fileMatches.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -64,10 +70,6 @@
       if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
         e.preventDefault();
         insertMention(fileMatches[mentionIdx].rel_path);
-        return;
-      }
-      if (e.key === 'Escape') {
-        mentionQuery = null;
         return;
       }
     }
@@ -130,7 +132,7 @@
           <button class="btn btn-sm" onclick={() => (newThreadMode = true)}>+ Thread</button>
         {/if}
 
-        <!-- Live Crew Pill -->
+        <!-- Live Crew & Multi-Approval Shortcut Pill -->
         {#if latestCrew}
           <button
             class="pill pill-crew crew-pill"
@@ -139,12 +141,27 @@
             title="Inspect isolated Crew Session sub-tab"
           >
             <span>Crew [{latestCrew.name}]</span>
+            {#if activeCrews.length > 1}
+              <span class="num">+{activeCrews.length - 1}</span>
+            {/if}
             {#if latestCrew.lease_files?.length}
               <span class="mono">• {latestCrew.lease_files[0]}</span>
             {/if}
             <span>• {latestCrew.status}</span>
           </button>
         {/if}
+
+        <button
+          class="btn btn-sm"
+          class:btn-danger={app.pendingApprovals.length > 0}
+          onclick={() => app.openApprovalHub('all')}
+          title="Open Pending Approvals & Crew Control List (Ctrl+Shift+A or /approvals)"
+        >
+          <span>{app.pendingApprovals.length > 0 ? `⏸ Approvals (${app.pendingApprovals.length})` : 'Approvals & Crew'}</span>
+          {#if activeCrews.length > 0}
+            <span class="pill pill-crew num">{activeCrews.length} Crew</span>
+          {/if}
+        </button>
       </div>
 
       <div class="subbar-right">
@@ -324,8 +341,21 @@
             <span class="pill pill-plan num">Queued ({app.queuedPrompts.length})</span>
             {#each app.queuedPrompts as qp, idx}
               <span class="q-chip">
-                <span class="q-txt">{qp}</span>
-                <button onclick={() => app.removeQueuedPrompt(idx)} aria-label="Remove queued message">×</button>
+                <span class="q-txt" title={qp}>{qp}</span>
+                {#if !app.turnActive}
+                  <button
+                    class="q-send"
+                    onclick={() => app.sendQueuedPromptNow(idx)}
+                    title="Send this follow-up now"
+                    aria-label="Send queued message now">▶</button
+                  >
+                {/if}
+                <button
+                  class="q-del"
+                  onclick={() => app.removeQueuedPrompt(idx)}
+                  title="Remove from queue"
+                  aria-label="Remove queued message">×</button
+                >
               </span>
             {/each}
           </div>
@@ -380,6 +410,12 @@
             </div>
           </div>
         </div>
+      </div>
+    {/if}
+
+    {#if app.chatSubTab !== 'main' && app.pendingApprovals.length > 0}
+      <div class="apr-wrap">
+        <ApprovalCard item={app.pendingApprovals[0]} />
       </div>
     {/if}
   </div>
@@ -652,6 +688,11 @@
     background: transparent;
     color: var(--danger);
     padding: 0 2px;
+    cursor: pointer;
+  }
+  .q-chip button.q-send {
+    color: var(--success, #a6e3a1);
+    font-size: 10px;
   }
   .composer-box {
     position: relative;

@@ -48,7 +48,7 @@
         {#if app.btwUsage}
           <span class="num muted">{app.btwUsage.prompt_tokens + app.btwUsage.completion_tokens} tok</span>
         {/if}
-        <button class="btn btn-sm" onclick={() => (app.btwOpen = false)}>Close</button>
+        <button class="btn btn-sm" onclick={() => (app.btwOpen = false)}>Close <span class="kbd">ESC</span></button>
       </div>
     </div>
 
@@ -108,6 +108,16 @@
           bind:value={question}
           oninput={(e) => updateMention((e.currentTarget as HTMLInputElement).value)}
           onkeydown={(e) => {
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
+              if (mentionQuery !== null) {
+                mentionQuery = null;
+              } else {
+                app.btwOpen = false;
+              }
+              return;
+            }
             if (mentionQuery !== null && fileMatches.length > 0) {
               if (e.key === 'ArrowDown') {
                 e.preventDefault();

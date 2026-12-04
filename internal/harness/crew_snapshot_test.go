@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -646,5 +647,97 @@ func TestCrewTransientErrorPreservesSessionAndLease(t *testing.T) {
 	}
 	if err := r.CloseCrew(res.CrewID, "completed"); err != nil {
 		t.Fatalf("CloseCrew: %v", err)
+	}
+}
+
+func TestParallelBatchPreflightSubmitsAllFiveApprovalsConcurrently(t *testing.T) {
+	ws := t.TempDir()
+	eng, err := core.NewEngine(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	for i := 1; i <= 5; i++ {
+		name := fmt.Sprintf("f%d.txt", i)
+		if err := os.WriteFile(filepath.Join(ws, name), []byte("old\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.Mount().SetMountedMode(name, mount.AccessGuarded, "manual"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	r := NewRunner(eng, Config{Provider: "deepseek", Model: "deepseek-chat", APIKey: "sk-batch", Out: &bytes.Buffer{}})
+	r.SetAutoApprovePolicy(r.DefaultAutoApprovePolicy())
+
+	type pendingReq struct {
+		dec   mcp.Decision
+		reply chan mcp.Verdict
+	}
+	arrivedCh := make(chan pendingReq, 5)
+
+	r.SetAskPolicyWithReason(func(d mcp.Decision) (mcp.Verdict, string, bool) {
+		rep := make(chan mcp.Verdict, 1)
+		arrivedCh <- pendingReq{dec: d, reply: rep}
+		v := <-rep
+		return v, "", true
+	})
+
+	calls := make([]toolCall, 5)
+	for i := 0; i < 5; i++ {
+		name := fmt.Sprintf("f%d.txt", i+1)
+		calls[i] = toolCall{
+			ID:   fmt.Sprintf("tc_%d", i+1),
+			Type: "function",
+			Function: functionCall{
+				Name:      "write_file",
+				Arguments: fmt.Sprintf(`{"path":%q,"content":"new-%d\n"}`, name, i+1),
+			},
+		}
+	}
+
+	doneCh := make(chan []toolOutcome, 1)
+	go func() {
+		doneCh <- r.executeToolCallsStatusWithCtx(context.Background(), calls, &bytes.Buffer{})
+	}()
+
+	// All 5 approval requests must arrive concurrently BEFORE any single request is answered!
+	var collected []pendingReq
+	deadline := time.After(3 * time.Second)
+	for len(collected) < 5 {
+		select {
+		case req := <-arrivedCh:
+			if req.dec.ActorID != "main" || req.dec.ActorName != "Main Agent" {
+				t.Fatalf("expected ActorID=main ActorName='Main Agent', got %+v", req.dec)
+			}
+			if req.dec.BatchTotal != 5 {
+				t.Fatalf("expected BatchTotal=5, got %+v", req.dec)
+			}
+			collected = append(collected, req)
+		case <-deadline:
+			t.Fatalf("timed out waiting for all 5 parallel approvals; only %d arrived", len(collected))
+		}
+	}
+
+	// Approve all 5 at once -> all 5 write_file calls execute in a single pass without needing an extra LLM round-trip!
+	for _, req := range collected {
+		req.reply <- mcp.VerdictOnce
+	}
+
+	select {
+	case outcomes := <-doneCh:
+		for i, out := range outcomes {
+			if out.isErr {
+				t.Fatalf("expected call %d to succeed after preflight batch approval, got err: %s", i+1, out.text)
+			}
+			name := fmt.Sprintf("f%d.txt", i+1)
+			got, err := os.ReadFile(filepath.Join(ws, name))
+			if err != nil || string(got) != fmt.Sprintf("new-%d\n", i+1) {
+				t.Fatalf("expected %s to contain new-%d, got %q (err=%v)", name, i+1, string(got), err)
+			}
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for batch tool execution to complete")
 	}
 }

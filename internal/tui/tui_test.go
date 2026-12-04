@@ -809,3 +809,120 @@ func TestAsyncCompactQueuesWithoutBlockingUIThread(t *testing.T) {
 		t.Fatalf("unexpected CompactDoneMsg stream entry: %+v", last)
 	}
 }
+
+func TestApprovalGateQueueScrollResetHeaderBadgeAndContextEscape(t *testing.T) {
+	ui.SetEnabled(false)
+	defer ui.ClearOverride()
+
+	m := NewModel(".")
+	m = m.Update(WindowSizeMsg{Width: 100, Height: 28})
+	m.StreamScroll = 15 // Simulate scrolled-up user viewport before approval arrives
+
+	reply1 := make(chan int, 1)
+	reply2 := make(chan int, 1)
+
+	// 1. First approval arrives: resets StreamScroll=0 and renders header indicator.
+	m = m.Update(ApprovalGateMsg{
+		Request: ApprovalRequest{
+			ActionType: "run_command",
+			Target:     "rm -rf dist/",
+		},
+		ReplyCh: reply1,
+	})
+	if m.StreamScroll != 0 {
+		t.Fatalf("expected StreamScroll reset to 0 on approval arrival, got %d", m.StreamScroll)
+	}
+	v1 := m.View()
+	if !strings.Contains(v1, "⏸ approval pending") {
+		t.Fatalf("expected header badge '⏸ approval pending' in Zone A:\n%s", v1)
+	}
+
+	// 2. Second concurrent approval arrives while first is active: queued, NOT overwriting reply1!
+	m = m.Update(ApprovalGateMsg{
+		Request: ApprovalRequest{
+			ActionType: "write_file",
+			Target:     "Dockerfile",
+		},
+		ReplyCh: reply2,
+	})
+	if m.Approval == nil || m.Approval.Target != "rm -rf dist/" {
+		t.Fatalf("expected first approval to remain active while second is queued, got %+v", m.Approval)
+	}
+	v2 := m.View()
+	if !strings.Contains(v2, "⏸ 2 approvals pending") {
+		t.Fatalf("expected header badge '⏸ 2 approvals pending' in Zone A:\n%s", v2)
+	}
+
+	// 3. Approve first gate ('y') -> unblocks reply1 and immediately promotes second gate!
+	m = m.Update(KeyMsg{Type: KeyRune, Rune: 'y'})
+	select {
+	case c1 := <-reply1:
+		if c1 != int(views.ApprovalApproveAndRun) {
+			t.Fatalf("expected reply1=ApprovalApproveAndRun, got %d", c1)
+		}
+	default:
+		t.Fatal("expected reply1 to receive approval verdict without blocking")
+	}
+	if m.Approval == nil || m.Approval.Target != "Dockerfile" {
+		t.Fatalf("expected queued second approval ('Dockerfile') to promote after first resolved, got %+v", m.Approval)
+	}
+
+	// 4. Cancel / Abort ('6') drains remaining approval with ApprovalAbortTask so no worker hangs.
+	m = m.Update(KeyMsg{Type: KeyRune, Rune: '6'})
+	select {
+	case c2 := <-reply2:
+		if c2 != int(views.ApprovalAbortTask) {
+			t.Fatalf("expected reply2=ApprovalAbortTask, got %d", c2)
+		}
+	default:
+		t.Fatal("expected reply2 to unblock on task abort")
+	}
+	if m.Approval != nil {
+		t.Fatalf("expected Approval to be nil after abort, got %+v", m.Approval)
+	}
+
+	// 5. SendApprovalGateWithContext escapes when msgCh is full and ctx/abortCh fires.
+	fullCh := make(chan any, 1)
+	fullCh <- TickMsg{}
+	abortCh := make(chan struct{})
+	close(abortCh)
+	got := SendApprovalGateWithContext(context.Background(), abortCh, fullCh, ApprovalRequest{Target: "wedged"})
+	if got != views.ApprovalAbortTask {
+		t.Fatalf("expected SendApprovalGateWithContext to return ApprovalAbortTask when abortCh closed on full msgCh, got %v", got)
+	}
+
+	// 6. Multi-approval queue cycle ('[' / ']') and batch approve-all ('0').
+	rA := make(chan int, 1)
+	rB := make(chan int, 1)
+	rC := make(chan int, 1)
+	m = m.Update(ApprovalGateMsg{Request: ApprovalRequest{AgentName: "Main Agent", ActionType: "write_file", Target: "a.go"}, ReplyCh: rA})
+	m = m.Update(ApprovalGateMsg{Request: ApprovalRequest{AgentName: "Crew [api]", ActionType: "write_file", Target: "b.go"}, ReplyCh: rB})
+	m = m.Update(ApprovalGateMsg{Request: ApprovalRequest{AgentName: "Crew [db]", ActionType: "write_file", Target: "c.go"}, ReplyCh: rC})
+
+	vMulti := m.View()
+	if !strings.Contains(vMulti, "[1/3] write_file · a.go (Main Agent)") || !strings.Contains(vMulti, "[2/3] write_file · b.go (Crew [api])") {
+		t.Fatalf("expected inline multi-approval queue list in modal:\n%s", vMulti)
+	}
+
+	// Press ']' -> rotates active approval to b.go!
+	m = m.Update(KeyMsg{Type: KeyRune, Rune: ']'})
+	if m.Approval == nil || m.Approval.Target != "b.go" {
+		t.Fatalf("expected ']' to cycle active approval to b.go, got %+v", m.Approval)
+	}
+
+	// Press '0' -> approves all 3 pending gates at once!
+	m = m.Update(KeyMsg{Type: KeyRune, Rune: '0'})
+	if m.Approval != nil || len(m.approvalQueue) != 0 {
+		t.Fatalf("expected '0' to drain all pending approvals, got active=%+v queue=%d", m.Approval, len(m.approvalQueue))
+	}
+	for idx, ch := range []chan int{rA, rB, rC} {
+		select {
+		case v := <-ch:
+			if v != int(views.ApprovalApproveAndRun) {
+				t.Fatalf("channel %d expected ApprovalApproveAndRun, got %d", idx, v)
+			}
+		default:
+			t.Fatalf("channel %d was not unblocked by '0' approve-all", idx)
+		}
+	}
+}

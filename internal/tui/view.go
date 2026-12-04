@@ -73,7 +73,17 @@ func (m Model) renderZoneA(width, totalHeight int) []string {
 		BoldFgHex(TextPrimary, "tether"),
 		FgHex(MutedMeta, " · "+shortenWorkspacePath(m.Workspace, max(10, width/3))),
 	)
-	right := fmt.Sprintf("%s %s ",
+	var approvalBadge string
+	if m.Approval != nil {
+		totalPending := 1 + len(m.approvalQueue)
+		if totalPending > 1 {
+			approvalBadge = BoldFgHex(ContextIdent, fmt.Sprintf("⏸ %d approvals pending · ", totalPending))
+		} else {
+			approvalBadge = BoldFgHex(ContextIdent, "⏸ approval pending · ")
+		}
+	}
+	right := fmt.Sprintf("%s%s %s ",
+		approvalBadge,
 		FgHex(MutedMeta, provModel+" ·"),
 		BoldFgHex(modeColor, strings.ToLower(m.Mode)),
 	)
@@ -233,6 +243,24 @@ func (m Model) renderZoneB(width, rows int) []string {
 	// Inline Permission / Approval Prompt rendered directly at the bottom of the stream
 	if m.Approval != nil {
 		appendBlank()
+		var queueItems []views.ApprovalQueueSummary
+		if len(m.approvalQueue) > 0 {
+			queueItems = make([]views.ApprovalQueueSummary, 0, 1+len(m.approvalQueue))
+			queueItems = append(queueItems, views.ApprovalQueueSummary{
+				AgentName:  m.Approval.AgentName,
+				ActionType: m.Approval.ActionType,
+				Target:     m.Approval.Target,
+				Active:     true,
+			})
+			for _, q := range m.approvalQueue {
+				queueItems = append(queueItems, views.ApprovalQueueSummary{
+					AgentName:  q.Request.AgentName,
+					ActionType: q.Request.ActionType,
+					Target:     q.Request.Target,
+					Active:     false,
+				})
+			}
+		}
 		modalLines := views.RenderApprovalModal(views.ApprovalModalProps{
 			ProposalID:     m.Approval.ProposalID,
 			AgentName:      m.Approval.AgentName,
@@ -242,8 +270,9 @@ func (m Model) renderZoneB(width, rows int) []string {
 			MainEvaluation: m.Approval.MainEvaluation,
 			DiffLines:      m.Approval.DiffLines,
 			SelectedOption: m.Approval.SelectedOption,
+			Queue:          queueItems,
 			Width:          width,
-			MaxDiffLines:   max(2, rows-12),
+			MaxDiffLines:   max(2, rows-12-len(queueItems)),
 		})
 		rendered = append(rendered, modalLines...)
 		return fitLines(rendered, width, rows, 0)
