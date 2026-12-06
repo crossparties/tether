@@ -3,6 +3,7 @@ package hooks
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -563,4 +564,123 @@ func TestPreToolUse_BlocksProtectedSubstrateWritesAndMutatingShellInCodeMode(t *
 func mustQuoteTestStr(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+func TestPreToolUse_PlanModeArgvGuardBlocksBypasses(t *testing.T) {
+	e := newTestEngine(t)
+	h := NewHandler(e)
+	if err := e.SetMode("plan"); err != nil {
+		t.Fatalf("SetMode plan: %v", err)
+	}
+
+	blocked := []string{
+		"rm\ta.go",
+		"sed --in-place 's/a/b/' a.go",
+		"python3 -c \"open('a.go','w').write('x')\"",
+		"git commit -m wip",
+		"tee a.go",
+		"touch new.go",
+	}
+	for _, cmd := range blocked {
+		payload := `{"tool_name":"run_command","tool_call":{"name":"run_command","args":{"command":` + mustQuoteTestStr(cmd) + `}}}`
+		out, err := h.Handle("PreToolUse", strings.NewReader(payload))
+		if err != nil {
+			t.Fatalf("Handle(%q): %v", cmd, err)
+		}
+		if !strings.Contains(out, `"deny"`) {
+			t.Errorf("expected plan mode argv guard to deny %q, got %s", cmd, out)
+		}
+	}
+
+	if err := e.SetMode("review"); err != nil {
+		t.Fatalf("SetMode review: %v", err)
+	}
+	for _, cmd := range []string{"touch new.go", "rm a.go"} {
+		payload := `{"tool_name":"run_command","tool_call":{"name":"run_command","args":{"command":` + mustQuoteTestStr(cmd) + `}}}`
+		out, err := h.Handle("PreToolUse", strings.NewReader(payload))
+		if err != nil {
+			t.Fatalf("Handle review(%q): %v", cmd, err)
+		}
+		if !strings.Contains(out, `"deny"`) {
+			t.Errorf("expected review mode argv guard to deny %q, got %s", cmd, out)
+		}
+	}
+}
+
+func TestPreToolUse_ShellSnapshotRecoversGitCheckoutAndRm(t *testing.T) {
+	e := newTestEngine(t)
+	h := NewHandler(e)
+	_ = e.SetMode("code")
+	if err := e.SetProjectSetting("current_turn", "turn-hook-shell"); err != nil {
+		t.Fatal(err)
+	}
+
+	gitRun := func(args ...string) {
+		t.Helper()
+		c := exec.Command("git", args...)
+		c.Dir = e.Workspace
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	gitRun("init")
+	gitRun("config", "user.name", "Test User")
+	gitRun("config", "user.email", "test@example.com")
+
+	tracked := filepath.Join(e.Workspace, "app.go")
+	if err := os.WriteFile(tracked, []byte("package app\n// v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("add", "app.go")
+	gitRun("commit", "-m", "init")
+
+	// Uncommitted edits + sibling file to be deleted via rm -rf dir.
+	dirtyContent := "package app\n// dirty local edit\n"
+	if err := os.WriteFile(tracked, []byte(dirtyContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	victimDir := filepath.Join(e.Workspace, "victim")
+	if err := os.MkdirAll(victimDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	victimFile := filepath.Join(victimDir, "data.txt")
+	if err := os.WriteFile(victimFile, []byte("precious\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. PreToolUse captures git dirty files before git checkout -- app.go.
+	gitPayload := `{"tool_name":"run_command","tool_call":{"name":"run_command","args":{"command":"git checkout -- app.go"}}}`
+	out, err := h.Handle("PreToolUse", strings.NewReader(gitPayload))
+	if err != nil || !strings.Contains(out, `"allow"`) {
+		t.Fatalf("expected allow for git checkout in code mode, got %s err=%v", out, err)
+	}
+	gitRun("checkout", "--", "app.go")
+	if _, err := h.Handle("PostToolUse", strings.NewReader(gitPayload)); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. PreToolUse captures subdir files before rm -rf victim.
+	rmPayload := `{"tool_name":"run_command","tool_call":{"name":"run_command","args":{"command":"rm -rf victim"}}}`
+	out, err = h.Handle("PreToolUse", strings.NewReader(rmPayload))
+	if err != nil || !strings.Contains(out, `"allow"`) {
+		t.Fatalf("expected allow for rm -rf victim in code mode, got %s err=%v", out, err)
+	}
+	if err := os.RemoveAll(victimDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Handle("PostToolUse", strings.NewReader(rmPayload)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restore via snapshot store and verify both app.go and victim/data.txt recover!
+	store := snapshot.New(e.Workspace)
+	if _, err := store.Restore("turn-hook-shell", e.Workspace); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if got, _ := os.ReadFile(tracked); string(got) != dirtyContent {
+		t.Fatalf("after undo app.go = %q, want %q", got, dirtyContent)
+	}
+	if got, err := os.ReadFile(victimFile); err != nil || string(got) != "precious\n" {
+		t.Fatalf("after undo victim/data.txt = %q, err=%v", got, err)
+	}
 }

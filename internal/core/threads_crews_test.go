@@ -198,4 +198,51 @@ func TestListThreadEventsForLoadAndOversizedToolCallArgs(t *testing.T) {
 	if decoded.Role != "assistant" || len(decoded.ToolCalls) != 1 || decoded.ToolCalls[0].ID != "tc-huge" || decoded.ToolCalls[0].Function.Name != "write_file" {
 		t.Fatalf("expected assistant role & tool_call metadata preserved, got %+v", decoded)
 	}
+
+	// ListThreadEventsForActor must also return the newest 500 events (seq 11..510), not oldest 1..500.
+	actorEvs, err := e.ListThreadEventsForActor("thr-510", "", 500)
+	if err != nil {
+		t.Fatalf("ListThreadEventsForActor: %v", err)
+	}
+	if len(actorEvs) != 500 || actorEvs[0].Seq != 11 || actorEvs[len(actorEvs)-1].Seq != 510 {
+		t.Fatalf("ListThreadEventsForActor expected newest seq 11..510, got len=%d range=%d..%d",
+			len(actorEvs), actorEvs[0].Seq, actorEvs[len(actorEvs)-1].Seq)
+	}
+}
+
+func TestCommandPrefixGrantBlocksChainingAndPeekPreservesOneShot(t *testing.T) {
+	e := newTestEngine(t)
+
+	if err := e.AddCommandGrant("go test", true); err != nil {
+		t.Fatalf("AddCommandGrant prefix: %v", err)
+	}
+	if ok, err := e.HasCommandGrant("go test ./..."); err != nil || !ok {
+		t.Fatalf("expected simple prefix match to pass, got ok=%v err=%v", ok, err)
+	}
+	for _, chained := range []string{
+		"go test ./... && echo pwned",
+		"go test ./... ; ls",
+		"go test ./... | cat",
+		"go test $(whoami)",
+		`go test "$(whoami)"`,
+		"go test ./... > out.txt",
+	} {
+		if ok, err := e.HasCommandGrant(chained); err != nil || ok {
+			t.Errorf("expected prefix grant to reject chained command %q, got ok=%v err=%v", chained, ok, err)
+		}
+	}
+
+	// One-shot exact grant must survive HasCommandGrantPeek and be consumed by HasCommandGrant.
+	if err := e.AddCommandGrant("make deploy", false); err != nil {
+		t.Fatalf("AddCommandGrant once: %v", err)
+	}
+	if ok, err := e.HasCommandGrantPeek("make deploy"); err != nil || !ok {
+		t.Fatalf("expected HasCommandGrantPeek true, got ok=%v err=%v", ok, err)
+	}
+	if ok, err := e.HasCommandGrant("make deploy"); err != nil || !ok {
+		t.Fatalf("expected HasCommandGrant true after peek, got ok=%v err=%v", ok, err)
+	}
+	if ok, err := e.HasCommandGrant("make deploy"); err != nil || ok {
+		t.Fatalf("expected second HasCommandGrant false after consumption, got ok=%v err=%v", ok, err)
+	}
 }

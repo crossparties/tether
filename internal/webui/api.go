@@ -121,6 +121,9 @@ func (s *Server) handleSetupStatus(w http.ResponseWriter, _ *http.Request) {
 			break
 		}
 	}
+	if !hasGlobalKeys && run != nil && run.HasConfiguredAPIKey() {
+		hasGlobalKeys = true
+	}
 
 	ws := ""
 	mode := "code"
@@ -428,6 +431,7 @@ func (s *Server) handleProjectOpen(w http.ResponseWriter, r *http.Request) {
 
 	newCfg := s.baseRunnerCfg
 	newRun := harness.NewRunner(newEng, newCfg)
+	_ = newRun.LoadThread(newEng.SessionID)
 	s.bindRunner(newRun)
 	newReg := mcp.NewClientRegistry(ws)
 
@@ -1032,10 +1036,31 @@ func (s *Server) handleThreadEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	for i := range events {
+		if events[i].Role == "condensation" {
+			events[i].PayloadJSON = stripCondensationMessages(events[i].PayloadJSON)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"thread": th,
 		"events": events,
 	})
+}
+
+func stripCondensationMessages(raw string) string {
+	var p map[string]any
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		return raw
+	}
+	if _, has := p["messages"]; !has {
+		return raw
+	}
+	delete(p, "messages")
+	b, err := json.Marshal(p)
+	if err != nil {
+		return raw
+	}
+	return string(b)
 }
 
 func (s *Server) handleChatSend(w http.ResponseWriter, r *http.Request) {
@@ -1109,6 +1134,13 @@ func (s *Server) handleChatBtw(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleChatBtwPromote(w http.ResponseWriter, r *http.Request) {
+	s.turnMu.Lock()
+	active := s.activeTurnCancel != nil
+	s.turnMu.Unlock()
+	if active {
+		writeError(w, http.StatusConflict, errTurnAlreadyActive.Error())
+		return
+	}
 	_, run := s.activeState()
 	if run == nil {
 		writeError(w, http.StatusServiceUnavailable, "runner unavailable")
@@ -1263,6 +1295,13 @@ func (s *Server) handleChatApproval(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleChatCompact(w http.ResponseWriter, r *http.Request) {
+	s.turnMu.Lock()
+	active := s.activeTurnCancel != nil
+	s.turnMu.Unlock()
+	if active {
+		writeError(w, http.StatusConflict, errTurnAlreadyActive.Error())
+		return
+	}
 	_, run := s.activeState()
 	if run == nil {
 		writeError(w, http.StatusServiceUnavailable, "runner unavailable")
@@ -1478,7 +1517,7 @@ func (s *Server) handleDiffsGet(w http.ResponseWriter, _ *http.Request) {
 		turns = append(turns, tv)
 	}
 
-	gitStatus, gitDiff := readGitDiffSummary(eng.Workspace)
+	gitStatus, gitDiff := readGitDiffSummary(eng.Workspace, eng.Mount())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"turns":      turns,
 		"git_status": gitStatus,
@@ -1486,26 +1525,83 @@ func (s *Server) handleDiffsGet(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func readGitDiffSummary(workspace string) (statusOut, diffOut string) {
+func readGitDiffSummary(workspace string, mountEng *mount.Engine) (statusOut, diffOut string) {
 	if !fileExists(filepath.Join(workspace, ".git")) {
 		return "", ""
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
+	allowedPath := func(rel string) bool {
+		if mountEng == nil {
+			return true
+		}
+		rel = strings.TrimSpace(strings.Trim(rel, `"`))
+		if rel == "" {
+			return true
+		}
+		return mountEng.AuthorizePath(rel, mount.OpRead, "code").Allowed
+	}
+
 	stCmd := exec.CommandContext(ctx, "git", "status", "--short")
 	stCmd.Dir = workspace
 	if b, err := stCmd.Output(); err == nil {
-		statusOut = strings.TrimSpace(string(b))
+		var kept []string
+		for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			// Format: "XY path" or "R  old -> new"
+			pathPart := strings.TrimSpace(line)
+			if len(line) > 3 {
+				pathPart = strings.TrimSpace(line[3:])
+			}
+			if _, after, ok := strings.Cut(pathPart, " -> "); ok {
+				if !allowedPath(after) {
+					continue
+				}
+			} else if !allowedPath(pathPart) {
+				continue
+			}
+			kept = append(kept, line)
+		}
+		statusOut = strings.Join(kept, "\n")
 	}
 	dfCmd := exec.CommandContext(ctx, "git", "diff", "--no-ext-diff")
 	dfCmd.Dir = workspace
 	if b, err := dfCmd.Output(); err == nil {
+		raw := string(b)
+		if mountEng != nil && strings.Contains(raw, "diff --git ") {
+			var filtered strings.Builder
+			for _, chunk := range strings.Split(raw, "\ndiff --git ") {
+				if chunk == "" {
+					continue
+				}
+				fullChunk := chunk
+				if !strings.HasPrefix(chunk, "diff --git ") {
+					fullChunk = "diff --git " + chunk
+				}
+				firstLine, _, _ := strings.Cut(fullChunk, "\n")
+				fields := strings.Fields(firstLine)
+				p := ""
+				if len(fields) >= 4 {
+					p = strings.TrimPrefix(fields[3], "b/")
+				}
+				if p != "" && !allowedPath(p) {
+					continue
+				}
+				if filtered.Len() > 0 {
+					filtered.WriteByte('\n')
+				}
+				filtered.WriteString(fullChunk)
+			}
+			raw = filtered.String()
+		}
 		const maxDiffBytes = 64 * 1024
-		if len(b) > maxDiffBytes {
-			diffOut = string(b[:maxDiffBytes]) + "\n... [git diff truncated] ..."
+		if len(raw) > maxDiffBytes {
+			diffOut = raw[:maxDiffBytes] + "\n... [git diff truncated] ..."
 		} else {
-			diffOut = string(b)
+			diffOut = raw
 		}
 	}
 	return statusOut, diffOut
@@ -2006,6 +2102,9 @@ func (s *Server) handleMCPPatch(w http.ResponseWriter, r *http.Request) {
 	if newFP != oldFP && !s.isMCPTested(existing.Name, newFP) {
 		s.clearMCPTested(existing.Name)
 	}
+	if _, run := s.activeState(); run != nil && run.ExternalMCP() != nil {
+		_ = run.ExternalMCP().Disconnect(existing.Name)
+	}
 	writeJSON(w, http.StatusOK, updated.MaskedView())
 }
 
@@ -2026,6 +2125,9 @@ func (s *Server) handleMCPDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.clearMCPTested(name)
+	if _, run := s.activeState(); run != nil && run.ExternalMCP() != nil {
+		_ = run.ExternalMCP().Disconnect(name)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": name})
 }
 
@@ -2154,6 +2256,9 @@ func (s *Server) handleMCPToggle(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if _, run := s.activeState(); run != nil && run.ExternalMCP() != nil {
+		_ = run.ExternalMCP().Disconnect(existing.Name)
 	}
 	writeJSON(w, http.StatusOK, updated.MaskedView())
 }

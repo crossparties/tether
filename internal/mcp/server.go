@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -113,6 +115,12 @@ func (s *Server) SetAskPolicy(fn func(Decision) (Verdict, bool)) {
 	defer s.askMu.Unlock()
 	s.ask = fn
 	s.askWithReason = nil
+}
+
+func (s *Server) hasInteractiveAsker() bool {
+	s.askMu.Lock()
+	defer s.askMu.Unlock()
+	return s.ask != nil || s.askWithReason != nil
 }
 
 // SetAskPolicyWithReason installs an interactive asker that can also return an
@@ -273,6 +281,25 @@ func (s *Server) recordSnapshotAfter(canonPath string) {
 		return
 	}
 	_ = store.RecordPostHash(turn, canonPath)
+}
+
+func (s *Server) activeSnapshotContext() (*snapshot.Store, string, string) {
+	s.snapMu.RLock()
+	store := s.snapshotStore
+	turn := s.snapshotTurn
+	crew := s.snapshotCrew
+	s.snapMu.RUnlock()
+	if store != nil && turn != "" {
+		return store, turn, crew
+	}
+	if s.engine != nil && s.engine.Workspace != "" {
+		if turnVal, err := s.engine.GetProjectSetting("current_turn"); err == nil {
+			if trimmed := strings.TrimSpace(turnVal); trimmed != "" {
+				return snapshot.New(s.engine.Workspace), trimmed, ""
+			}
+		}
+	}
+	return nil, "", ""
 }
 
 // SetAutoApprovePolicy installs a predicate that lets non-critical mutations
@@ -450,7 +477,9 @@ func (s *Server) ServeIO(r io.Reader, w io.Writer) error {
 		var body []byte
 		if strings.HasPrefix(line, "Content-Length:") {
 			var contentLength int
-			fmt.Sscanf(line, "Content-Length: %d", &contentLength)
+			if n, _ := fmt.Sscanf(line, "Content-Length: %d", &contentLength); n != 1 || contentLength <= 0 || contentLength > maxExternalHTTPReply {
+				return fmt.Errorf("invalid Content-Length: %d", contentLength)
+			}
 			// Read until empty line
 			for {
 				headerLine, err := reader.ReadString('\n')
@@ -729,14 +758,21 @@ func (s *Server) CallTool(name string, args json.RawMessage) (string, bool) {
 	case "decision_add":
 		return s.toolDecisionAdd(args)
 	// Internal stdio approval protocol tools (used by `tether mcp` external clients & tests).
-	case "approve_change":
-		return s.toolApproveChange("approve", args), false
-	case "reject_change":
-		return s.toolApproveChange("reject", args), false
+	// Never permit self-approval when read-only or when an interactive human asker is installed.
+	case "approve_change", "reject_change", "revoke_grants":
+		if s.IsReadOnly() || s.hasInteractiveAsker() {
+			return fmt.Sprintf("DENIED BY TETHER GUARD: tool %q is not permitted in this session", name), true
+		}
+		switch name {
+		case "approve_change":
+			return s.toolApproveChange("approve", args), false
+		case "reject_change":
+			return s.toolApproveChange("reject", args), false
+		default:
+			return s.toolRevokeGrants(), false
+		}
 	case "list_grants":
 		return s.toolListGrants(), false
-	case "revoke_grants":
-		return s.toolRevokeGrants(), false
 	default:
 		return fmt.Sprintf("unknown tool: %s", name), true
 	}
@@ -818,8 +854,14 @@ func (s *Server) toolApproveChange(action string, args json.RawMessage) string {
 	// Command grants are a separate namespace. "all" against a shell command
 	// means "every command starting with this prefix", which is the only
 	// reading that makes "stop asking about go test" possible.
+	// Destructive commands never receive standing prefix grants; downgrade to one-shot exact.
 	if params.Kind == core.GrantKindCommand || params.Kind == core.GrantKindCommandPrefix {
 		prefix := params.Kind == core.GrantKindCommandPrefix
+		if prefix {
+			if isDest, _ := safety.IsDestructiveCommand(path); isDest {
+				prefix = false
+			}
+		}
 		if err := s.engine.AddCommandGrant(path, prefix); err != nil {
 			return fmt.Sprintf("error recording approval: %v", err)
 		}
@@ -1876,12 +1918,32 @@ func leadingWhitespace(s string) string {
 }
 
 func (s *Server) execRunCommand(m *mutation) (string, bool) {
+	ws := s.workspace()
+	store, turn, crew := s.activeSnapshotContext()
+	var pre map[string]shellSnapEntry
+	if store != nil && turn != "" {
+		okRO, _ := safety.IsReadOnlyCommand(m.command)
+		okVal, _ := safety.IsValidationCommand(m.command)
+		if !okRO && !okVal {
+			pre = s.captureWorkspacePreState(ws, s.mountEngine(), s.mode())
+		}
+	}
+
 	ctx, cancel := context.WithTimeout(s.activeContext(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", "-c", m.command)
-	cmd.Dir = s.workspace()
+	cmd.Dir = ws
+	cmd.Env = sanitizeShellExecEnv(os.Environ())
+	configureProcessGroup(cmd)
+	cmd.Cancel = func() error {
+		killProcessGroup(cmd)
+		return nil
+	}
 	cmd.WaitDelay = 2 * time.Second
 	out, err := cmd.CombinedOutput()
+	if pre != nil {
+		s.reconcileWorkspacePostState(store, turn, crew, ws, s.mountEngine(), s.mode(), pre)
+	}
 	output := string(out)
 	if len(output) > 16384 {
 		output = output[:16384] + "\n... [truncated at 16KB]"
@@ -1893,4 +1955,110 @@ func (s *Server) execRunCommand(m *mutation) (string, bool) {
 		return "(command completed with no output)", false
 	}
 	return output, false
+}
+
+// sanitizeShellExecEnv strips credential and API-key environment variables from
+// agent-executed shell commands while keeping toolchain variables (PATH, GOPATH, etc.).
+func sanitizeShellExecEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok || isSecretEnvKey(k) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func isSecretEnvKey(k string) bool {
+	u := strings.ToUpper(strings.TrimSpace(k))
+	for _, substr := range []string{"API_KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "PRIVATE_KEY", "CREDENTIAL", "AUTH_HEADER"} {
+		if strings.Contains(u, substr) {
+			return true
+		}
+	}
+	for _, prefix := range []string{"AWS_", "OPENAI_", "ANTHROPIC_", "DEEPSEEK_", "OPENROUTER_", "GROQ_", "GEMINI_", "TETHER_API", "TETHER_TOKEN"} {
+		if strings.HasPrefix(u, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+const (
+	maxShellSnapFileBytes  = 4 << 20
+	maxShellSnapTotalBytes = 64 << 20
+)
+
+type shellSnapEntry struct {
+	canonPath string
+	hash      string
+	content   []byte
+	tooLarge  bool
+}
+
+func (s *Server) captureWorkspacePreState(ws string, mountEng *mount.Engine, mode string) map[string]shellSnapEntry {
+	if mountEng == nil || ws == "" {
+		return nil
+	}
+	state := make(map[string]shellSnapEntry)
+	var totalBytes int64
+	_ = s.walkWorkspaceFiles(mountEng, ws, mode, func(dec mount.Decision) bool {
+		info, err := os.Stat(dec.CanonicalPath)
+		if err != nil {
+			return true
+		}
+		if info.Size() > maxShellSnapFileBytes || totalBytes+info.Size() > maxShellSnapTotalBytes {
+			state[dec.RelPath] = shellSnapEntry{canonPath: dec.CanonicalPath, tooLarge: true}
+			return true
+		}
+		data, err := os.ReadFile(dec.CanonicalPath)
+		if err != nil {
+			return true
+		}
+		totalBytes += int64(len(data))
+		sum := sha256.Sum256(data)
+		state[dec.RelPath] = shellSnapEntry{
+			canonPath: dec.CanonicalPath,
+			hash:      hex.EncodeToString(sum[:]),
+			content:   data,
+		}
+		return true
+	})
+	return state
+}
+
+func (s *Server) reconcileWorkspacePostState(store *snapshot.Store, turn, crew, ws string, mountEng *mount.Engine, mode string, pre map[string]shellSnapEntry) {
+	if store == nil || turn == "" || mountEng == nil || pre == nil {
+		return
+	}
+	seenPost := make(map[string]bool, len(pre))
+	_ = s.walkWorkspaceFiles(mountEng, ws, mode, func(dec mount.Decision) bool {
+		seenPost[dec.RelPath] = true
+		old, wasPresent := pre[dec.RelPath]
+		if !wasPresent {
+			_ = store.RecordObservedChange(turn, crew, dec.CanonicalPath, false, nil)
+			return true
+		}
+		if old.tooLarge {
+			return true
+		}
+		data, err := os.ReadFile(dec.CanonicalPath)
+		if err != nil {
+			return true
+		}
+		sum := sha256.Sum256(data)
+		curHash := hex.EncodeToString(sum[:])
+		if curHash != old.hash {
+			_ = store.RecordObservedChange(turn, crew, dec.CanonicalPath, true, old.content)
+		}
+		return true
+	})
+	for rel, old := range pre {
+		if seenPost[rel] || old.tooLarge {
+			continue
+		}
+		_ = store.RecordObservedChange(turn, crew, old.canonPath, true, old.content)
+	}
 }

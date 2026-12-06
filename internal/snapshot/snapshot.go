@@ -131,7 +131,7 @@ func (s *Store) CaptureForCrew(turn, crewID, path string) error {
 	switch {
 	case readErr == nil:
 		entry.State = Modified
-		entry.Backup = filepath.Join(sanitize(turn), sanitize(stored)+".bak")
+		entry.Backup = filepath.Join(sanitize(turn), backupFileName(stored))
 		if err := os.WriteFile(filepath.Join(s.root, entry.Backup), content, 0644); err != nil {
 			return fmt.Errorf("write backup: %w", err)
 		}
@@ -176,6 +176,99 @@ func (s *Store) RecordPostHash(turn, path string) error {
 		}
 	}
 	return nil
+}
+
+// RecordObservedChange records a pre-observed file mutation (e.g. from shell execution)
+// into turn's snapshot manifest while preserving the earliest pre-turn baseline if the
+// file was already captured in this turn.
+func (s *Store) RecordObservedChange(turn, crewID, path string, existedBefore bool, beforeContent []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	index, err := s.load(turn)
+	if err != nil {
+		return err
+	}
+	if crewID != "" && index.CrewID == "" {
+		index.CrewID = crewID
+	}
+
+	resolvedPath, err := s.resolve(path)
+	if err != nil {
+		return err
+	}
+	stored, err := s.relativePath(resolvedPath)
+	if err != nil {
+		return err
+	}
+
+	postHash, err := fileSHA256(resolvedPath)
+	if err != nil {
+		return err
+	}
+
+	for i := range index.Entries {
+		if index.Entries[i].Path == stored {
+			index.Entries[i].PostHash = postHash
+			return s.save(turn, index)
+		}
+	}
+
+	dir := s.dir(turn)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("create snapshot dir: %w", err)
+	}
+
+	entry := Entry{
+		Path:     stored,
+		CrewID:   crewID,
+		PostHash: postHash,
+		Created:  s.now(),
+	}
+	if existedBefore {
+		entry.State = Modified
+		entry.Backup = filepath.Join(sanitize(turn), backupFileName(stored))
+		if err := os.WriteFile(filepath.Join(s.root, entry.Backup), beforeContent, 0644); err != nil {
+			return fmt.Errorf("write backup: %w", err)
+		}
+	} else {
+		entry.State = Created
+	}
+
+	index.Entries = append(index.Entries, entry)
+	return s.save(turn, index)
+}
+
+// RefreshTurnPostHashes updates PostHash for every recorded entry in turn to match
+// the current on-disk state after an external tool or shell command completes.
+func (s *Store) RefreshTurnPostHashes(turn string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	index, err := s.load(turn)
+	if err != nil || len(index.Entries) == 0 {
+		return err
+	}
+
+	changed := false
+	for i := range index.Entries {
+		p, rerr := s.resolve(index.Entries[i].Path)
+		if rerr != nil {
+			continue
+		}
+		h, herr := fileSHA256(p)
+		if herr != nil {
+			continue
+		}
+		if index.Entries[i].PostHash != h {
+			index.Entries[i].PostHash = h
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return s.save(turn, index)
 }
 
 // LoadIndex reads the snapshot manifest for turn.
@@ -652,6 +745,13 @@ func shortHash(h string) string {
 		return h
 	}
 	return h[:12]
+}
+
+// backupFileName appends a short path hash so distinct paths with the same
+// sanitized name (e.g. "a/b.go" and "a_b.go") never overwrite each other's backups.
+func backupFileName(stored string) string {
+	sum := sha256.Sum256([]byte(stored))
+	return fmt.Sprintf("%s_%x.bak", sanitize(stored), sum[:4])
 }
 
 // sanitize makes a value safe to use as a single path element.

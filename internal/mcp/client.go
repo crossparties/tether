@@ -530,6 +530,28 @@ func (m *ClientManager) testResolvedServer(ctx context.Context, srv, resolved Ex
 	return res, nil
 }
 
+// Disconnect closes any live external MCP connection for server name so config edits,
+// toggles, or removals immediately drop stale transports and stdio subprocesses.
+func (m *ClientManager) Disconnect(name string) error {
+	if m == nil {
+		return nil
+	}
+	key := strings.ToLower(strings.TrimSpace(name))
+	if key == "" {
+		return nil
+	}
+	m.mu.Lock()
+	c, ok := m.conns[key]
+	if ok {
+		delete(m.conns, key)
+	}
+	m.mu.Unlock()
+	if ok && c != nil {
+		return c.Close()
+	}
+	return nil
+}
+
 // Close shuts down all active external MCP connections cleanly (zero zombie processes).
 func (m *ClientManager) Close() error {
 	if m == nil {

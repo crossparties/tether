@@ -67,8 +67,10 @@ type Engine struct {
 	leases      map[string]leaseEntry
 	builtin     []Rule
 	custom      []Rule
-	parseErrs   []error
-	loadedStamp fileStamp
+	parseErrs       []error
+	loadedStamp     fileStamp
+	mountedModes    map[string]AccessMode
+	mountedLoaded   bool
 }
 
 // NewEngine constructs a read-safe Mount Engine rooted at workspace without
@@ -107,6 +109,8 @@ func (e *Engine) BindDB(readDB, writeDB *sql.DB) {
 	e.mu.Lock()
 	e.readDB = readDB
 	e.writeDB = writeDB
+	e.mountedModes = nil
+	e.mountedLoaded = false
 	e.mu.Unlock()
 	_ = e.Reload()
 }
@@ -254,15 +258,61 @@ func (e *Engine) SetMountedMode(relPath string, accessMode AccessMode, source st
 			source = excluded.source,
 			updated_at = CURRENT_TIMESTAMP
 	`, norm, string(accessMode), source)
+	if err == nil {
+		e.mu.Lock()
+		if e.mountedModes == nil {
+			e.mountedModes = make(map[string]AccessMode)
+		}
+		e.mountedModes[norm] = accessMode
+		e.mu.Unlock()
+	}
 	return err
+}
+
+func (e *Engine) loadMountedModes() map[string]AccessMode {
+	e.mu.RLock()
+	if e.mountedLoaded {
+		m := e.mountedModes
+		e.mu.RUnlock()
+		return m
+	}
+	readDB := e.readDB
+	e.mu.RUnlock()
+	if readDB == nil {
+		return nil
+	}
+
+	rows, err := readDB.Query(`SELECT rel_path, access_mode FROM mounted_files`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	loaded := make(map[string]AccessMode)
+	for rows.Next() {
+		var p, mode string
+		if rows.Scan(&p, &mode) == nil {
+			loaded[p] = AccessMode(mode)
+		}
+	}
+
+	e.mu.Lock()
+	if !e.mountedLoaded {
+		// Preserve any entries written concurrently via SetMountedMode before initial load finished.
+		for k, v := range e.mountedModes {
+			loaded[k] = v
+		}
+		e.mountedModes = loaded
+		e.mountedLoaded = true
+	}
+	m := e.mountedModes
+	e.mu.Unlock()
+	return m
 }
 
 // GetMountedMode checks mounted_files for relPath or its nearest ancestor directory.
 func (e *Engine) GetMountedMode(relPath string) (AccessMode, bool) {
-	e.mu.RLock()
-	readDB := e.readDB
-	e.mu.RUnlock()
-	if readDB == nil {
+	modes := e.loadMountedModes()
+	if len(modes) == 0 {
 		return "", false
 	}
 	norm := strings.Trim(filepath.ToSlash(filepath.Clean(relPath)), "/")
@@ -270,12 +320,12 @@ func (e *Engine) GetMountedMode(relPath string) (AccessMode, bool) {
 		return "", false
 	}
 
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	cur := norm
 	for {
-		var mode string
-		err := readDB.QueryRow(`SELECT access_mode FROM mounted_files WHERE rel_path = ?`, cur).Scan(&mode)
-		if err == nil {
-			return AccessMode(mode), true
+		if mode, ok := e.mountedModes[cur]; ok {
+			return mode, true
 		}
 		parent := filepath.ToSlash(filepath.Dir(cur))
 		if parent == "." || parent == "/" || parent == cur {
@@ -548,7 +598,28 @@ func (e *Engine) ShouldSkipDir(relDir string) bool {
 			return false
 		}
 	}
+	if e.hasMountedOverrideUnder(norm) {
+		return false
+	}
 	return true
+}
+
+func (e *Engine) hasMountedOverrideUnder(normDir string) bool {
+	if len(e.loadMountedModes()) == 0 {
+		return false
+	}
+	prefix := normDir + "/"
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	for p, mode := range e.mountedModes {
+		if mode == AccessIgnored {
+			continue
+		}
+		if p == normDir || strings.HasPrefix(p, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func negationMayMatchInsideDir(r Rule, normDir string) bool {

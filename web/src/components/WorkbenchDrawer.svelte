@@ -1,114 +1,163 @@
 <script lang="ts">
   import { app } from '../lib/store.svelte';
   import type { WorkbenchTab } from '../lib/types';
-  import FilesTab from './workbench/FilesTab.svelte';
+  import Icon from './Icon.svelte';
   import DiffsTab from './workbench/DiffsTab.svelte';
+  import FilesTab from './workbench/FilesTab.svelte';
   import PlannerTab from './workbench/PlannerTab.svelte';
-  import TodosTab from './workbench/TodosTab.svelte';
-  import TerminalTab from './workbench/TerminalTab.svelte';
-  import UsageTab from './workbench/UsageTab.svelte';
   import PreviewTab from './workbench/PreviewTab.svelte';
+  import UsageTab from './workbench/UsageTab.svelte';
 
-  const tabs: Array<{ id: WorkbenchTab; label: string }> = [
-    { id: 'files', label: 'Files & Mounts' },
-    { id: 'diffs', label: 'Diff & Undo' },
-    { id: 'planner', label: 'Planner' },
-    { id: 'todos', label: 'Todos' },
+  const baseTabs: Array<{ id: WorkbenchTab; label: string }> = [
+    { id: 'files', label: 'Files' },
+    { id: 'diffs', label: 'Changes' },
+    { id: 'planner', label: 'Plan' },
     { id: 'terminal', label: 'Terminal' },
-    { id: 'usage', label: 'Usage & Cache' },
     { id: 'preview', label: 'Preview' },
   ];
 
-  const pendingTodos = $derived(app.todos.filter((t) => t.Status !== 'completed').length);
+  let pendingTodos = $derived(app.todos.filter((t) => t.Status !== 'completed').length);
+
+  let visibleTabs = $derived.by(() => {
+    const base = [...baseTabs];
+    if (app.workbenchTab === 'usage' && !base.some((t) => t.id === 'usage')) {
+      base.push({ id: 'usage', label: 'Usage' });
+    }
+    return base;
+  });
+
+  let effectiveTab = $derived.by<WorkbenchTab>(() =>
+    app.workbenchTab === 'todos' ? 'planner' : app.workbenchTab
+  );
 </script>
 
-<section class="drawer">
-  <div class="tab-rail" role="tablist">
-    {#each tabs as tab (tab.id)}
-      <button
-        role="tab"
-        aria-selected={app.workbenchTab === tab.id}
-        class="tab-btn"
-        class:active={app.workbenchTab === tab.id}
-        onclick={() => (app.workbenchTab = tab.id)}
-      >
-        <span>{tab.label}</span>
-        {#if tab.id === 'todos' && pendingTodos > 0}
-          <span class="badge num">{pendingTodos}</span>
-        {/if}
-      </button>
-    {/each}
+<aside class="drawer" aria-label="Workspace Panel">
+  <div class="drawer-tabs">
+    <div class="tab-strip" role="tablist" aria-label="Workspace Sections">
+      {#each visibleTabs as tab}
+        <button
+          type="button"
+          class="tab-btn"
+          class:active={effectiveTab === tab.id}
+          role="tab"
+          aria-selected={effectiveTab === tab.id}
+          onclick={() => (app.workbenchTab = tab.id)}
+        >
+          <span>{tab.label}</span>
+          {#if tab.id === 'planner' && pendingTodos > 0}
+            <span class="tab-badge">{pendingTodos}</span>
+          {/if}
+        </button>
+      {/each}
+    </div>
+    <button
+      type="button"
+      class="btn btn-ghost btn-icon"
+      title="Close workspace panel (Ctrl+B)"
+      aria-label="Close workspace panel"
+      onclick={() => (app.drawerOpen = false)}
+    >
+      <Icon name="close" size={14} />
+    </button>
   </div>
 
-  <div class="tab-body">
-    {#if app.workbenchTab === 'files'}
+  <div class="drawer-body">
+    {#if effectiveTab === 'files'}
       <FilesTab />
-    {:else if app.workbenchTab === 'diffs'}
+    {:else if effectiveTab === 'diffs'}
       <DiffsTab />
-    {:else if app.workbenchTab === 'planner'}
+    {:else if effectiveTab === 'planner'}
       <PlannerTab />
-    {:else if app.workbenchTab === 'todos'}
-      <TodosTab />
-    {:else if app.workbenchTab === 'terminal'}
-      <TerminalTab />
-    {:else if app.workbenchTab === 'usage'}
+    {:else if effectiveTab === 'terminal'}
+      {#await import('./workbench/TerminalTab.svelte')}
+        <div class="lazy-note">Loading terminal…</div>
+      {:then { default: TerminalTab }}
+        <TerminalTab />
+      {/await}
+    {:else if effectiveTab === 'usage'}
       <UsageTab />
-    {:else}
+    {:else if effectiveTab === 'preview'}
       <PreviewTab />
     {/if}
   </div>
-</section>
+</aside>
 
 <style>
   .drawer {
     display: flex;
     flex-direction: column;
     height: 100%;
-    min-height: 0;
-    background: var(--base);
+    background: var(--bg-panel);
+    min-width: 0;
   }
-  .tab-rail {
+
+  .drawer-tabs {
     display: flex;
-    flex-wrap: wrap;
-    gap: 4px;
-    padding: 8px 10px;
-    background: var(--mantle);
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 10px 0 12px;
     border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    flex-shrink: 0;
   }
+
+  .tab-strip {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow-x: auto;
+    min-width: 0;
+  }
+
   .tab-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    padding: 10px 10px;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    border-bottom: 2px solid transparent;
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    padding: 5px 9px;
-    border-radius: var(--radius-sm);
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--subtext);
-    font-size: 12px;
-    font-weight: 500;
+    gap: 6px;
+    white-space: nowrap;
+    border-radius: 0;
+    min-height: 40px;
   }
+
   .tab-btn:hover {
-    background: var(--overlay);
     color: var(--text);
   }
+
   .tab-btn.active {
-    background: var(--overlay);
-    border-color: var(--border);
-    color: var(--main);
+    color: var(--accent);
+    border-bottom-color: var(--accent);
     font-weight: 600;
   }
-  .badge {
-    padding: 0 5px;
-    border-radius: 999px;
-    background: rgba(249, 226, 175, 0.2);
-    color: var(--plan);
+
+  .tab-badge {
     font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-family: var(--font-mono);
   }
-  .tab-body {
+
+  .drawer-body {
     flex: 1;
     min-height: 0;
-    padding: 10px;
+    overflow: hidden;
     display: flex;
     flex-direction: column;
+    padding: 12px;
+  }
+
+  .lazy-note {
+    padding: 20px;
+    font-size: 12.5px;
+    color: var(--text-muted);
   }
 </style>

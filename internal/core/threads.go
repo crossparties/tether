@@ -213,7 +213,15 @@ func (e *Engine) AppendThreadEvent(ev ConversationEvent) (ConversationEvent, err
 			ev.UsageID = "main"
 		}
 	}
-	ev.PayloadJSON = boundEventPayloadJSON(ev.PayloadJSON)
+	// Condensation checkpoints carry the authoritative post-condensation history and must
+	// never be middle-truncated; truncating them would corrupt the restored context.
+	if ev.Role == "condensation" {
+		if strings.TrimSpace(ev.PayloadJSON) == "" {
+			ev.PayloadJSON = "{}"
+		}
+	} else {
+		ev.PayloadJSON = boundEventPayloadJSON(ev.PayloadJSON)
+	}
 	if ev.TokenEst <= 0 {
 		ev.TokenEst = (len(ev.PayloadJSON) + 3) / 4
 	}
@@ -290,7 +298,7 @@ func (e *Engine) queryThreadEvents(threadID, crewID string, filterCrew bool, lim
 			SELECT id, thread_id, crew_id, seq, role, usage_id, payload_json, token_est, COALESCE(created_at, '')
 			FROM conversation_events
 			WHERE thread_id = ? AND crew_id = ?
-			ORDER BY seq ASC, id ASC
+			ORDER BY seq DESC, id DESC
 			LIMIT ?
 		`, threadID, crewID, limit)
 	} else {
@@ -298,7 +306,7 @@ func (e *Engine) queryThreadEvents(threadID, crewID string, filterCrew bool, lim
 			SELECT id, thread_id, crew_id, seq, role, usage_id, payload_json, token_est, COALESCE(created_at, '')
 			FROM conversation_events
 			WHERE thread_id = ?
-			ORDER BY seq ASC, id ASC
+			ORDER BY seq DESC, id DESC
 			LIMIT ?
 		`, threadID, limit)
 	}
@@ -320,6 +328,9 @@ func (e *Engine) queryThreadEvents(threadID, crewID string, filterCrew bool, lim
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
 	}
 	return out, nil
 }
@@ -361,6 +372,8 @@ func (e *Engine) ListThreadEventsForLoad(threadID, crewID string, fallbackLimit 
 	var rows *sql.Rows
 	reverseResult := false
 	if condSeq.Valid {
+		// No LIMIT here: the condensation checkpoint is the authoritative context base,
+		// so truncating the tail would silently drop the newest turns.
 		rows, err = db.Query(`
 			SELECT id, thread_id, crew_id, seq, role, usage_id, payload_json, token_est, COALESCE(created_at, '')
 			FROM conversation_events

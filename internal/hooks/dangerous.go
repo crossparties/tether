@@ -58,9 +58,18 @@ func classifyCommand(command string) danger {
 
 // classifyArgv decides for a single simple command.
 func classifyArgv(args []string) danger {
-	// Skip leading environment assignments: FOO=bar rm -rf /
-	for len(args) > 0 && isAssignment(args[0]) {
-		args = args[1:]
+	// Skip leading environment assignments and common wrapper binaries (`env`, `command`,
+	// `timeout`, `nice`, `nohup`, `stdbuf`, `sudo`, `time`) so `env rm -rf /` is caught.
+	for len(args) > 0 {
+		if isAssignment(args[0]) {
+			args = args[1:]
+			continue
+		}
+		unwrapped := unwrapDangerousWrapper(args)
+		if len(unwrapped) == len(args) {
+			break
+		}
+		args = unwrapped
 	}
 	if len(args) == 0 {
 		return danger{level: allow}
@@ -131,16 +140,13 @@ func classifyRM(args []string) danger {
 	// makes even a literal "/" destructive, so treat it as always denied.
 	for _, target := range targets {
 		if isRootPath(target) {
-			if recursive || noPreserveRoot || true {
-				return danger{
-					level:  deny,
-					token:  "rm -rf /",
-					detail: "deletes the filesystem root",
-				}
+			_ = recursive
+			_ = noPreserveRoot
+			return danger{
+				level:  deny,
+				token:  "rm -rf /",
+				detail: "deletes the filesystem root",
 			}
-		}
-		if noPreserveRoot && isRootPath(target) {
-			return danger{level: deny, token: "rm -rf /", detail: "deletes the filesystem root"}
 		}
 		if isHomeOrSystemPath(target) {
 			return danger{
@@ -344,16 +350,75 @@ func classifyAwkProgram(args []string) danger {
 	return danger{level: allow}
 }
 
-// classifyNestedShell blocks `bash -c "rm -rf /"` by re-classifying the body.
+// classifyNestedShell blocks `bash -c "rm -rf /"` and bundled flags like `sh -ec "rm -rf /"`.
 func classifyNestedShell(program string, args []string) danger {
+	if program == "eval" {
+		if d := classifyCommand(strings.Join(args, " ")); d.level == deny {
+			return d
+		}
+		return danger{level: allow}
+	}
 	for i, a := range args {
-		if a == "-c" && i+1 < len(args) {
+		if a == "--" {
+			break
+		}
+		if isShellCommandFlag(a) && i+1 < len(args) {
 			if d := classifyCommand(args[i+1]); d.level == deny {
 				return d
 			}
 		}
 	}
 	return danger{level: allow}
+}
+
+func isShellCommandFlag(a string) bool {
+	if a == "-c" || a == "--command" {
+		return true
+	}
+	return strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 1 && strings.ContainsRune(a[1:], 'c')
+}
+
+func unwrapDangerousWrapper(args []string) []string {
+	bin := path.Base(args[0])
+	switch bin {
+	case "command", "nohup", "time":
+		i := 1
+		for i < len(args) && strings.HasPrefix(args[i], "-") {
+			i++
+		}
+		return args[i:]
+	case "env", "sudo", "nice", "stdbuf", "timeout":
+		i := 1
+		if bin == "timeout" && i < len(args) && !strings.HasPrefix(args[i], "-") {
+			i++
+		}
+		for i < len(args) {
+			v := args[i]
+			if v == "--" {
+				i++
+				break
+			}
+			if strings.HasPrefix(v, "-") {
+				i++
+				if (v == "-u" || v == "-g" || v == "-n" || v == "-C" || v == "-i" || v == "-o" || v == "-e" || v == "-k" || v == "-s") && i < len(args) {
+					i++
+				}
+				continue
+			}
+			if bin == "env" && isAssignment(v) {
+				i++
+				continue
+			}
+			if bin == "timeout" && i == 1 {
+				i++
+				continue
+			}
+			break
+		}
+		return args[i:]
+	default:
+		return args
+	}
 }
 
 // isRootPath reports whether a path refers to the filesystem root, including
@@ -408,10 +473,8 @@ func isAssignment(token string) bool {
 		c := token[i]
 		switch {
 		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == '_':
+		case i > 0 && c >= '0' && c <= '9':
 		default:
-			if i == 0 || (c >= '0' && c <= '9') {
-				return false
-			}
 			return false
 		}
 	}

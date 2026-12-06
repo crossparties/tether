@@ -2,6 +2,7 @@
   import { app } from '../../lib/store.svelte';
 
   let pathInput = $state('index.html');
+  let activePath = $state('index.html');
   let nonce = $state(0);
 
   const htmlCandidates = $derived.by(() => {
@@ -12,7 +13,7 @@
   });
 
   const iframeSrc = $derived.by(() => {
-    const clean = pathInput.trim().replace(/^\/+/, '') || 'index.html';
+    const clean = activePath.trim().replace(/^\/+/, '') || 'index.html';
     const encoded = clean.split('/').map(encodeURIComponent).join('/');
     return `/preview/${encoded}?_=${nonce}`;
   });
@@ -23,6 +24,7 @@
     class="pv-bar"
     onsubmit={(e) => {
       e.preventDefault();
+      activePath = pathInput;
       nonce++;
     }}
   >
@@ -32,7 +34,9 @@
         class="select pv-sel"
         value={pathInput}
         onchange={(e) => {
-          pathInput = (e.currentTarget as HTMLSelectElement).value;
+          const val = (e.currentTarget as HTMLSelectElement).value;
+          pathInput = val;
+          activePath = val;
           nonce++;
         }}
       >

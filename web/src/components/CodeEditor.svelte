@@ -1,14 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { Compartment, EditorState } from '@codemirror/state';
-  import { EditorView, drawSelection, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers } from '@codemirror/view';
-  import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
-  import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
-  import { javascript } from '@codemirror/lang-javascript';
-  import { python } from '@codemirror/lang-python';
-  import { markdown } from '@codemirror/lang-markdown';
-  import { json } from '@codemirror/lang-json';
-  import { tags } from '@lezer/highlight';
+  import type { Compartment } from '@codemirror/state';
+  import type { EditorView } from '@codemirror/view';
   import { app } from '../lib/store.svelte';
 
   let {
@@ -25,19 +18,23 @@
     onchange?: (next: string) => void;
   } = $props();
 
+  type LoaderMod = typeof import('../lib/codemirror-loader');
+
   let host: HTMLDivElement | undefined = $state();
+  let loading = $state(true);
+  let mod: LoaderMod | null = null;
   let view: EditorView | null = null;
+  let langComp: Compartment | null = null;
+  let themeComp: Compartment | null = null;
+  let readOnlyComp: Compartment | null = null;
   let lastEmitted = '';
+  let destroyed = false;
 
-  const langComp = new Compartment();
-  const themeComp = new Compartment();
-  const readOnlyComp = new Compartment();
-
-  function pickLanguage(name: string) {
+  function pickLanguage(cm: LoaderMod, name: string) {
     const low = name.toLowerCase();
-    if (low.endsWith('.py')) return python();
-    if (low.endsWith('.md') || low.endsWith('.markdown')) return markdown();
-    if (low.endsWith('.json')) return json();
+    if (low.endsWith('.py')) return cm.python();
+    if (low.endsWith('.md') || low.endsWith('.markdown')) return cm.markdown();
+    if (low.endsWith('.json')) return cm.json();
     if (
       low.endsWith('.ts') ||
       low.endsWith('.tsx') ||
@@ -46,14 +43,14 @@
       low.endsWith('.mjs') ||
       low.endsWith('.svelte')
     ) {
-      return javascript({ typescript: low.endsWith('.ts') || low.endsWith('.tsx'), jsx: true });
+      return cm.javascript({ typescript: low.endsWith('.ts') || low.endsWith('.tsx'), jsx: true });
     }
     return [];
   }
 
-  function makeCatppuccinTheme(mode: 'mocha' | 'latte') {
+  function makeCatppuccinTheme(cm: LoaderMod, mode: 'mocha' | 'latte') {
     const dark = mode === 'mocha';
-    const baseTheme = EditorView.theme(
+    const baseTheme = cm.EditorView.theme(
       {
         '&': {
           backgroundColor: dark ? '#1E1E2E' : '#EFF1F5',
@@ -93,36 +90,42 @@
       { dark }
     );
 
-    const hl = HighlightStyle.define([
-      { tag: [tags.keyword, tags.operatorKeyword], color: dark ? '#CBA6F7' : '#8839EF' },
-      { tag: [tags.function(tags.variableName), tags.labelName], color: dark ? '#89B4FA' : '#1E66F5' },
-      { tag: [tags.string, tags.special(tags.string)], color: dark ? '#A6E3A1' : '#40A02B' },
-      { tag: [tags.number, tags.bool, tags.atom], color: dark ? '#FAB387' : '#FE640B' },
-      { tag: [tags.typeName, tags.className, tags.propertyName], color: dark ? '#F9E2AF' : '#DF8E1D' },
-      { tag: [tags.comment, tags.meta], color: dark ? '#6C7086' : '#6C6F85', fontStyle: 'italic' },
-      { tag: [tags.heading], color: dark ? '#CBA6F7' : '#8839EF', fontWeight: '700' },
-      { tag: [tags.invalid], color: dark ? '#F38BA8' : '#D20F39' },
+    const hl = cm.HighlightStyle.define([
+      { tag: [cm.tags.keyword, cm.tags.operatorKeyword], color: dark ? '#CBA6F7' : '#8839EF' },
+      { tag: [cm.tags.function(cm.tags.variableName), cm.tags.labelName], color: dark ? '#89B4FA' : '#1E66F5' },
+      { tag: [cm.tags.string, cm.tags.special(cm.tags.string)], color: dark ? '#A6E3A1' : '#40A02B' },
+      { tag: [cm.tags.number, cm.tags.bool, cm.tags.atom], color: dark ? '#FAB387' : '#FE640B' },
+      { tag: [cm.tags.typeName, cm.tags.className, cm.tags.propertyName], color: dark ? '#F9E2AF' : '#DF8E1D' },
+      { tag: [cm.tags.comment, cm.tags.meta], color: dark ? '#6C7086' : '#6C6F85', fontStyle: 'italic' },
+      { tag: [cm.tags.heading], color: dark ? '#CBA6F7' : '#8839EF', fontWeight: '700' },
+      { tag: [cm.tags.invalid], color: dark ? '#F38BA8' : '#D20F39' },
     ]);
 
-    return [baseTheme, syntaxHighlighting(hl)];
+    return [baseTheme, cm.syntaxHighlighting(hl)];
   }
 
-  onMount(() => {
-    if (!host) return;
+  onMount(async () => {
+    const cm = await import('../lib/codemirror-loader');
+    if (destroyed || !host) return;
+    mod = cm;
+    langComp = new cm.Compartment();
+    themeComp = new cm.Compartment();
+    readOnlyComp = new cm.Compartment();
+
     lastEmitted = value;
-    const state = EditorState.create({
+    const state = cm.EditorState.create({
       doc: value,
       extensions: [
-        lineNumbers(),
-        highlightActiveLineGutter(),
-        highlightActiveLine(),
-        drawSelection(),
-        history(),
-        keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
-        langComp.of(pickLanguage(filename)),
-        themeComp.of(makeCatppuccinTheme(app.theme)),
-        readOnlyComp.of(EditorState.readOnly.of(readonly)),
-        EditorView.updateListener.of((u) => {
+        cm.lineNumbers(),
+        cm.highlightActiveLineGutter(),
+        cm.highlightActiveLine(),
+        cm.drawSelection(),
+        cm.history(),
+        cm.keymap.of(readonly ? [...cm.defaultKeymap] : [...cm.defaultKeymap, ...cm.historyKeymap, cm.indentWithTab]),
+        langComp.of(pickLanguage(cm, filename)),
+        themeComp.of(makeCatppuccinTheme(cm, app.theme)),
+        readOnlyComp.of(cm.EditorState.readOnly.of(readonly)),
+        cm.EditorView.updateListener.of((u) => {
           if (u.docChanged && onchange) {
             const next = u.state.doc.toString();
             lastEmitted = next;
@@ -131,23 +134,23 @@
         }),
       ],
     });
-    view = new EditorView({ state, parent: host });
+    view = new cm.EditorView({ state, parent: host });
+    loading = false;
   });
 
   $effect(() => {
-    if (!view) return;
-    const nextTheme = app.theme;
-    view.dispatch({ effects: themeComp.reconfigure(makeCatppuccinTheme(nextTheme)) });
+    if (!view || !mod || !themeComp) return;
+    view.dispatch({ effects: themeComp.reconfigure(makeCatppuccinTheme(mod, app.theme)) });
   });
 
   $effect(() => {
-    if (!view) return;
-    view.dispatch({ effects: langComp.reconfigure(pickLanguage(filename)) });
+    if (!view || !mod || !langComp) return;
+    view.dispatch({ effects: langComp.reconfigure(pickLanguage(mod, filename)) });
   });
 
   $effect(() => {
-    if (!view) return;
-    view.dispatch({ effects: readOnlyComp.reconfigure(EditorState.readOnly.of(readonly)) });
+    if (!view || !mod || !readOnlyComp) return;
+    view.dispatch({ effects: readOnlyComp.reconfigure(mod.EditorState.readOnly.of(readonly)) });
   });
 
   $effect(() => {
@@ -162,12 +165,17 @@
   });
 
   onDestroy(() => {
+    destroyed = true;
     view?.destroy();
     view = null;
   });
 </script>
 
-<div class="cm-host" style:min-height={minHeight} bind:this={host}></div>
+<div class="cm-host" style:min-height={minHeight} bind:this={host}>
+  {#if loading}
+    <div class="cm-loading">Loading editor…</div>
+  {/if}
+</div>
 
 <style>
   .cm-host {
@@ -177,6 +185,13 @@
     height: 100%;
     display: flex;
     flex-direction: column;
+    background: var(--bg-panel);
+  }
+
+  .cm-loading {
+    padding: 16px;
+    font-size: 12px;
+    color: var(--text-muted);
   }
 
   .cm-host :global(.cm-editor) {

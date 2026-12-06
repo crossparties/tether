@@ -262,6 +262,8 @@ func NewEngine(workspace string) (*Engine, error) {
 }
 
 func (e *Engine) Close() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	var errs []error
 	if e.readDB != nil {
 		if err := e.readDB.Close(); err != nil {
@@ -1010,7 +1012,7 @@ func (e *Engine) SetMode(mode string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.mode = mode
-	if e.SessionID != "" {
+	if e.SessionID != "" && e.writeDB != nil {
 		_, err := e.writeDB.Exec(`UPDATE sessions SET mode = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, mode, e.SessionID)
 		return err
 	}
@@ -1020,7 +1022,7 @@ func (e *Engine) SetMode(mode string) error {
 func (e *Engine) GetMode() string {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	if e.SessionID != "" {
+	if e.SessionID != "" && e.readDB != nil {
 		var mode string
 		err := e.readDB.QueryRow(`SELECT COALESCE(mode, 'code') FROM sessions WHERE id = ?`, e.SessionID).Scan(&mode)
 		if err == nil && mode != "" {
@@ -1034,7 +1036,7 @@ func (e *Engine) GetMode() string {
 }
 
 func (e *Engine) IsWriteAllowed() bool {
-	return e.GetMode() != "plan"
+	return e.GetMode() == "code"
 }
 
 // ClassifyTask returns the recommended execution mode based on prompt prefix.

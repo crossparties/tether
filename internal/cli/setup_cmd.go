@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"bufio"
@@ -296,6 +296,7 @@ func runWebCommand(args []string, out, errOut io.Writer) int {
 	defer engine.Close()
 
 	runner := harness.NewRunner(engine, cfg)
+	_ = runner.LoadThread(engine.SessionID)
 	defer func() { _ = runner.Close() }()
 
 	srv, err := webui.NewServer(webui.Config{

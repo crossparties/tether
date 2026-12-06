@@ -8,13 +8,14 @@ import type {
   ConversationEvent,
   ConversationThread,
   CrewSession,
-  CustomizeTab,
   DiffsResponse,
   GovernanceMode,
   LeaseInfo,
   MountsListResponse,
   PendingApproval,
   ProjectInfo,
+  SettingsResponse,
+  SettingsTab,
   SetupStatusResponse,
   ThemeMode,
   TodoItem,
@@ -37,13 +38,12 @@ function parseEventToTimeline(ev: ConversationEvent): ChatTimelineItem | null {
 
   if (ev.role === 'condensation') {
     const count = Number(payload.condensed_count ?? 0);
-    const reason = String(payload.reason ?? 'threshold');
     const summary = String(payload.summary ?? '');
     return {
       id: `ev-${ev.id}`,
       kind: 'condensation',
       content: summary,
-      noticeKind: `EpisodicCondenser (${count} events, ${reason})`,
+      noticeKind: `Context compacted (${count} messages summarized)`,
       createdAt: ev.created_at,
     };
   }
@@ -91,15 +91,17 @@ class TetherStore {
   bootstrapping = $state(true);
 
   activeView = $state<AppView>('chat');
+  settingsTab = $state<SettingsTab>('models');
   workbenchTab = $state<WorkbenchTab>('files');
   filesSubView = $state<'mounted' | 'unmounted' | 'ignore'>('mounted');
-  customizeTab = $state<CustomizeTab>('mcp');
-  drawerOpen = $state(true);
+  drawerOpen = $state(false);
 
   commandPaletteOpen = $state(false);
   projectPickerOpen = $state(false);
   btwOpen = $state(false);
   approvalHubOpen = $state(false);
+  usagePopoverOpen = $state(false);
+  modelPopoverOpen = $state(false);
   approvalHubFilter = $state<'all' | string>('all'); // 'all' | 'main' | crew_id
 
   sseConnected = $state(false);
@@ -116,7 +118,7 @@ class TetherStore {
   timeline = $state<ChatTimelineItem[]>([]);
   turnActive = $state(false);
   activeTurnId = $state('');
-  queuedPrompts = $state<string[]>([]);
+  queuedPrompts = $state<Array<{ threadId: string; prompt: string }>>([]);
   pendingApprovals = $state<PendingApproval[]>([]);
 
   // Active Crew Sub-Tab
@@ -146,6 +148,8 @@ class TetherStore {
   private es: EventSource | null = null;
   private turnWatchdog: ReturnType<typeof setInterval> | null = null;
   private dispatchingCount = 0;
+  private finishingTurn = false;
+  private conflictRetryCount = 0;
   private toastSeq = 0;
   private timelineSeq = 0;
   private abortedByUser = false;
@@ -161,6 +165,30 @@ class TetherStore {
     } else {
       this.applyTheme('mocha', false);
     }
+    // Retired preference: drop any stale Simple/Expert flag from older builds.
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem('tether.ui_experience');
+    }
+  }
+
+  get hasProviderReady(): boolean {
+    const prov = this.project?.provider || this.setupStatus?.active_provider || '';
+    return (
+      (this.setupStatus?.has_global_keys ?? false) ||
+      (this.setupStatus?.keys?.length ?? 0) > 0 ||
+      prov === 'ollama'
+    );
+  }
+
+  closePopovers() {
+    this.usagePopoverOpen = false;
+    this.modelPopoverOpen = false;
+  }
+
+  openSettings(tab: SettingsTab = 'models') {
+    this.settingsTab = tab;
+    this.activeView = 'settings';
+    this.closePopovers();
   }
 
   applyTheme(next: ThemeMode, persist = true) {
@@ -174,7 +202,12 @@ class TetherStore {
   }
 
   toggleTheme() {
-    this.applyTheme(this.theme === 'mocha' ? 'latte' : 'mocha');
+    const next: ThemeMode = this.theme === 'mocha' ? 'latte' : 'mocha';
+    this.applyTheme(next);
+    void apiFetch('/api/v1/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ global: { theme: next } }),
+    }).catch(() => {});
   }
 
   notify(text: string, kind: 'info' | 'success' | 'warn' | 'error' = 'info') {
@@ -212,8 +245,8 @@ class TetherStore {
     }
   }
 
-  async refreshAll(isInitial = false) {
-    const [proj, setup, threadsRes, mountsRes, crewsRes, todosRes, tokensRes, planRes, settingsRes] = await Promise.all([
+  async refreshAll(_isInitial = false) {
+    const [proj, setup, threadsRes, mountsRes, crewsRes, todosRes, tokensRes, planRes, settingsRes, diffsRes] = await Promise.all([
       apiFetch<ProjectInfo>('/api/v1/project').catch(() => null),
       apiFetch<SetupStatusResponse>('/api/v1/setup/status').catch(() => null),
       apiFetch<{ active_thread_id: string; threads: ConversationThread[] }>('/api/v1/threads').catch(() => null),
@@ -223,12 +256,13 @@ class TetherStore {
       apiFetch<TokensResponse>('/api/v1/tokens').catch(() => null),
       apiFetch<{ content: string; mode: GovernanceMode }>('/api/v1/plan').catch(() => null),
       apiFetch<{ global?: Record<string, unknown> }>('/api/v1/settings').catch(() => null),
+      apiFetch<DiffsResponse>('/api/v1/diffs').catch(() => null),
     ]);
 
     if (proj) {
       this.project = proj;
       this.mode = proj.mode;
-      if (typeof proj.turn_active === 'boolean') {
+      if (typeof proj.turn_active === 'boolean' && this.dispatchingCount === 0 && !this.finishingTurn) {
         this.turnActive = proj.turn_active;
         if (proj.turn_active) {
           this.startTurnWatchdog();
@@ -236,7 +270,7 @@ class TetherStore {
           this.stopTurnWatchdog();
         }
       }
-      if (typeof proj.active_turn_id === 'string') {
+      if (typeof proj.active_turn_id === 'string' && this.dispatchingCount === 0 && !this.finishingTurn) {
         this.activeTurnId = proj.active_turn_id;
       }
       if (Array.isArray(proj.pending_approvals)) {
@@ -245,10 +279,9 @@ class TetherStore {
     }
     if (setup) {
       this.setupStatus = setup;
-      // Show Setup automatically only during initial load when no keys exist
-      if (isInitial && !setup.has_global_keys && this.timeline.length === 0) {
-        this.activeView = 'setup';
-      }
+    }
+    if (diffsRes) {
+      this.diffs = diffsRes;
     }
     if (threadsRes) {
       this.threads = threadsRes.threads ?? [];
@@ -275,6 +308,21 @@ class TetherStore {
     if (savedTheme === 'latte' || savedTheme === 'mocha') {
       this.applyTheme(savedTheme);
     }
+  }
+
+  /** Lightweight refresh for provider/model/budget changes without reloading files/diffs/threads. */
+  async refreshStatusLight() {
+    const [proj, setup, tokensRes] = await Promise.all([
+      apiFetch<ProjectInfo>('/api/v1/project').catch(() => null),
+      apiFetch<SetupStatusResponse>('/api/v1/setup/status').catch(() => null),
+      apiFetch<TokensResponse>('/api/v1/tokens').catch(() => null),
+    ]);
+    if (proj) {
+      this.project = proj;
+      this.mode = proj.mode;
+    }
+    if (setup) this.setupStatus = setup;
+    if (tokensRes) this.ingestTokens(tokensRes);
   }
 
   private ingestTokens(res: TokensResponse) {
@@ -366,97 +414,222 @@ class TetherStore {
     }
   }
 
-  async loadThreadEvents(threadID: string) {
+  async loadThreadEvents(threadID: string, preserveLocal = false) {
     if (!threadID) return;
     const res = await apiFetch<{ thread: ConversationThread; events: ConversationEvent[] }>(
       `/api/v1/threads/${encodeURIComponent(threadID)}/events`
     ).catch(() => null);
     if (!res) return;
+    // Ignore stale response if the user switched threads or a new turn started dispatching.
+    if (threadID !== this.activeThreadId || (this.turnActive && !this.finishingTurn)) return;
     const items: ChatTimelineItem[] = [];
     for (const ev of res.events ?? []) {
       const parsed = parseEventToTimeline(ev);
       if (parsed) items.push(parsed);
     }
-    this.timeline = items;
+    if (!preserveLocal) {
+      this.timeline = items;
+      return;
+    }
+    // Same-thread post-turn reload: keep on-screen transcript if server returned nothing usable,
+    // and preserve local-only notices/errors from this thread.
+    if (items.length === 0 && this.timeline.length > 0) return;
+    const persistedIds = new Set(items.map((m) => m.id));
+    const localOnly = this.timeline.filter(
+      (m) => !persistedIds.has(m.id) && (m.kind === 'notice' || m.kind === 'error')
+    );
+    this.timeline = localOnly.length > 0 ? [...items, ...localOnly] : items;
   }
 
-  async selectThread(threadID: string) {
-    if (this.turnActive) {
+  async selectThread(threadID: string): Promise<boolean> {
+    if (this.turnActive || this.finishingTurn) {
       this.notify('Finish or abort the active turn before switching threads', 'warn');
-      return;
+      return false;
     }
-    await apiFetch<ConversationThread>('/api/v1/threads', {
-      method: 'POST',
-      body: JSON.stringify({ id: threadID }),
-    });
-    this.activeThreadId = threadID;
-    this.chatSubTab = 'main';
-    await this.loadThreadEvents(threadID);
-    await this.refreshCrews();
+    try {
+      await apiFetch<ConversationThread>('/api/v1/threads', {
+        method: 'POST',
+        body: JSON.stringify({ id: threadID }),
+      });
+      this.activeThreadId = threadID;
+      this.timeline = [];
+      this.chatSubTab = 'main';
+      await this.loadThreadEvents(threadID, false);
+      await this.refreshCrews();
+      return true;
+    } catch (err) {
+      this.notify(err instanceof Error ? err.message : 'Failed to switch thread', 'error');
+      return false;
+    }
   }
 
-  async createThread(title = '') {
-    if (this.turnActive) {
+  async createThread(title = ''): Promise<boolean> {
+    if (this.turnActive || this.finishingTurn) {
       this.notify('Finish or abort the active turn before creating a thread', 'warn');
-      return;
+      return false;
     }
-    const created = await apiFetch<ConversationThread>('/api/v1/threads', {
-      method: 'POST',
-      body: JSON.stringify({ title: title.trim() || undefined, mode: this.mode }),
-    });
-    this.activeThreadId = created.id;
-    this.timeline = [];
-    this.chatSubTab = 'main';
-    await this.refreshThreads();
+    try {
+      const created = await apiFetch<ConversationThread>('/api/v1/threads', {
+        method: 'POST',
+        body: JSON.stringify({ title: title.trim() || undefined, mode: this.mode }),
+      });
+      this.activeThreadId = created.id;
+      this.timeline = [];
+      this.chatSubTab = 'main';
+      await this.refreshThreads();
+      return true;
+    } catch (err) {
+      this.notify(err instanceof Error ? err.message : 'Failed to create thread', 'error');
+      return false;
+    }
   }
 
   async switchMode(next: GovernanceMode) {
-    await apiFetch('/api/v1/settings', {
-      method: 'PUT',
-      body: JSON.stringify({ mode: next }),
-    });
-    this.mode = next;
-    if (this.project) this.project = { ...this.project, mode: next };
-    this.notify(`Switched to [${next.toUpperCase()}] mode`, 'info');
+    try {
+      await apiFetch('/api/v1/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ mode: next }),
+      });
+      this.mode = next;
+      if (this.project) this.project = { ...this.project, mode: next };
+      this.notify(`Switched to [${next.toUpperCase()}] mode`, 'info');
+    } catch (err) {
+      this.notify(err instanceof Error ? err.message : 'Failed to switch mode', 'error');
+    }
+  }
+
+  async undoLastTurn() {
+    await this.refreshDiffs();
+    const latest = this.diffs?.turns?.[0]?.turn;
+    if (!latest) {
+      this.notify('Nothing to undo — no file changes captured yet.', 'info');
+      return;
+    }
+    try {
+      await apiFetch('/api/v1/diffs/undo-turn', {
+        method: 'POST',
+        body: JSON.stringify({ turn: latest, force: false }),
+      });
+      await Promise.all([this.refreshDiffs(), this.refreshMounts()]);
+      this.notify(`Restored changes from turn ${latest}`, 'success');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        this.activeView = 'chat';
+        this.drawerOpen = true;
+        this.workbenchTab = 'diffs';
+        this.notify('External edits detected — inspect conflict in Changes before forcing Undo.', 'warn');
+        return;
+      }
+      this.notify(err instanceof Error ? err.message : 'Undo failed', 'error');
+    }
   }
 
   async sendChat(rawPrompt: string) {
     const prompt = rawPrompt.trim();
     if (!prompt) return;
 
-    // Handle local slash-command ergonomics cleanly while preserving backend parity
-    if (prompt === '/approvals' || prompt === '/approval') {
+    const lower = prompt.toLowerCase();
+    // Handle local slash-command ergonomics cleanly without sending them to the LLM
+    if (lower === '/plan' || lower === '/mode plan') {
+      await this.switchMode('plan');
+      return;
+    }
+    if (lower === '/code' || lower === '/mode code') {
+      await this.switchMode('code');
+      return;
+    }
+    if (lower === '/review' || lower === '/mode review') {
+      await this.switchMode('review');
+      return;
+    }
+    if (lower === '/undo') {
+      await this.undoLastTurn();
+      return;
+    }
+    if (lower === '/new' || lower === '/clear') {
+      const ok = await this.createThread();
+      if (ok) this.notify('Started a new thread', 'info');
+      return;
+    }
+    if (lower === '/approvals' || lower === '/approval') {
       this.openApprovalHub('all');
       return;
     }
-    if (prompt === '/compact') {
+    if (lower === '/compact') {
       await this.compactNow();
       return;
     }
-    if (prompt.startsWith('/btw ')) {
+    if (lower.startsWith('/btw ')) {
       this.btwOpen = true;
       await this.sendBtw(prompt.slice(5));
       return;
     }
-    if (prompt === '/btw') {
+    if (lower === '/btw') {
       this.btwOpen = true;
       return;
     }
-    if (prompt.startsWith('/mode ')) {
-      const target = prompt.slice(6).trim().toLowerCase();
-      if (target === 'code' || target === 'plan' || target === 'review') {
-        await this.switchMode(target);
-        return;
-      }
+    if (lower === '/terminal') {
+      this.activeView = 'chat';
+      this.drawerOpen = true;
+      this.workbenchTab = 'terminal';
+      return;
+    }
+    if (lower === '/files') {
+      this.activeView = 'chat';
+      this.drawerOpen = true;
+      this.workbenchTab = 'files';
+      return;
+    }
+    if (lower === '/diff' || lower === '/changes') {
+      this.activeView = 'chat';
+      this.drawerOpen = true;
+      this.workbenchTab = 'diffs';
+      return;
+    }
+    if (lower === '/settings') {
+      this.openSettings('models');
+      return;
+    }
+    if (lower === '/mcp') {
+      this.openSettings('mcp');
+      return;
+    }
+    if (lower === '/skills') {
+      this.openSettings('skills');
+      return;
     }
 
-    if (this.turnActive) {
-      this.queuedPrompts = [...this.queuedPrompts, prompt];
+    if (this.turnActive || this.finishingTurn) {
+      this.queuedPrompts = [...this.queuedPrompts, { threadId: this.activeThreadId, prompt }];
       this.notify('Turn running — queued follow-up message', 'info');
       return;
     }
 
     await this.dispatchChatPrompt(prompt);
+  }
+
+  private async finishActiveTurn(finishedThreadId: string, flushQueue: boolean) {
+    if (this.finishingTurn) return;
+    this.finishingTurn = true;
+    this.stopTurnWatchdog();
+    try {
+      await Promise.all([
+        this.refreshTokens(),
+        this.refreshCrews(),
+        this.refreshThreads(),
+        this.refreshDiffs(),
+      ]).catch(() => {});
+      if (finishedThreadId && finishedThreadId === this.activeThreadId) {
+        await this.loadThreadEvents(finishedThreadId, true).catch(() => {});
+      }
+    } finally {
+      this.turnActive = false;
+      this.activeTurnId = '';
+      this.finishingTurn = false;
+    }
+    if (flushQueue) {
+      await this.flushNextQueuedPrompt();
+    }
   }
 
   private startTurnWatchdog() {
@@ -466,7 +639,7 @@ class TetherStore {
         this.stopTurnWatchdog();
         return;
       }
-      if (this.dispatchingCount > 0) return;
+      if (this.dispatchingCount > 0 || this.finishingTurn) return;
       try {
         const res = await apiFetch<{
           turn_active: boolean;
@@ -476,17 +649,10 @@ class TetherStore {
         if (Array.isArray(res.pending_approvals)) {
           this.pendingApprovals = res.pending_approvals;
         }
-        if (!res.turn_active && this.dispatchingCount === 0 && this.turnActive) {
+        if (!res.turn_active && this.dispatchingCount === 0 && !this.finishingTurn && this.turnActive) {
           // Backend turn already finished (e.g. SSE dropped or event was missed); reconcile cleanly
           this.timeline = this.timeline.map((m) => (m.streaming ? { ...m, streaming: false } : m));
-          this.turnActive = false;
-          this.activeTurnId = '';
-          this.stopTurnWatchdog();
-          await Promise.all([this.refreshTokens(), this.refreshCrews(), this.refreshThreads()]).catch(() => {});
-          if (this.activeThreadId) {
-            await this.loadThreadEvents(this.activeThreadId).catch(() => {});
-          }
-          await this.flushNextQueuedPrompt();
+          await this.finishActiveTurn(this.activeThreadId, true);
         }
       } catch {
         // Ignore transient network errors during poll
@@ -504,6 +670,7 @@ class TetherStore {
   private async dispatchChatPrompt(prompt: string) {
     this.abortedByUser = false;
     const localMsgId = `local-u-${++this.timelineSeq}`;
+    const dispatchThreadId = this.activeThreadId;
     this.timeline = [
       ...this.timeline,
       {
@@ -519,25 +686,30 @@ class TetherStore {
     try {
       const res = await apiFetch<{ accepted: boolean; turn_id: string; thread_id: string }>('/api/v1/chat/send', {
         method: 'POST',
-        body: JSON.stringify({ prompt, thread_id: this.activeThreadId || undefined }),
+        body: JSON.stringify({ prompt, thread_id: dispatchThreadId || undefined }),
       });
+      this.conflictRetryCount = 0;
       this.activeTurnId = res.turn_id;
       if (res.thread_id) this.activeThreadId = res.thread_id;
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         // Active turn still finishing or started concurrently; remove optimistic bubble and re-queue at front
         this.timeline = this.timeline.filter((m) => m.id !== localMsgId);
-        if (!this.queuedPrompts.includes(prompt)) {
-          this.queuedPrompts = [prompt, ...this.queuedPrompts];
-        }
-        await this.refreshApprovals();
-        if (!this.turnActive) {
+        this.queuedPrompts = [{ threadId: dispatchThreadId, prompt }, ...this.queuedPrompts];
+        await this.refreshApprovals(true);
+        if (!this.turnActive && !this.finishingTurn) {
           this.stopTurnWatchdog();
-          setTimeout(() => {
-            if (!this.turnActive && this.queuedPrompts.length > 0) {
-              void this.flushNextQueuedPrompt();
-            }
-          }, 120);
+          if (this.conflictRetryCount < 3) {
+            this.conflictRetryCount++;
+            setTimeout(() => {
+              if (!this.turnActive && !this.finishingTurn && this.queuedPrompts.length > 0) {
+                void this.flushNextQueuedPrompt();
+              }
+            }, 150 * this.conflictRetryCount);
+          } else {
+            this.conflictRetryCount = 0;
+            this.notify('Server busy — queued message kept in queue. Click Send now when ready.', 'warn');
+          }
         }
         return;
       }
@@ -557,27 +729,31 @@ class TetherStore {
   }
 
   async flushNextQueuedPrompt() {
-    if (this.turnActive || this.queuedPrompts.length === 0) return;
-    const [next, ...rest] = this.queuedPrompts;
-    this.queuedPrompts = rest;
-    if (next && next.trim()) {
-      await this.dispatchChatPrompt(next);
+    if (this.turnActive || this.finishingTurn || this.queuedPrompts.length === 0) return;
+    const idx = this.queuedPrompts.findIndex(
+      (q) => !q.threadId || !this.activeThreadId || q.threadId === this.activeThreadId
+    );
+    if (idx < 0) return;
+    const target = this.queuedPrompts[idx];
+    this.queuedPrompts = this.queuedPrompts.filter((_, i) => i !== idx);
+    if (target.prompt && target.prompt.trim()) {
+      await this.dispatchChatPrompt(target.prompt);
     }
   }
 
   async sendQueuedPromptNow(index: number) {
     if (index < 0 || index >= this.queuedPrompts.length) return;
-    if (this.turnActive) {
-      await this.refreshApprovals();
-      if (this.turnActive) {
-        this.notify('Wait for current turn to finish or click Abort first', 'warn');
+    if (this.turnActive || this.finishingTurn) {
+      await this.refreshApprovals(true);
+      if (this.turnActive || this.finishingTurn) {
+        this.notify('Wait for current turn to finish or click Stop first', 'warn');
         return;
       }
     }
     const target = this.queuedPrompts[index];
     this.queuedPrompts = this.queuedPrompts.filter((_, i) => i !== index);
-    if (target && target.trim()) {
-      await this.dispatchChatPrompt(target);
+    if (target.prompt && target.prompt.trim()) {
+      await this.dispatchChatPrompt(target.prompt);
     }
   }
 
@@ -587,12 +763,14 @@ class TetherStore {
 
   async abortChat() {
     this.abortedByUser = true;
-    this.queuedPrompts = [];
     try {
       await apiFetch('/api/v1/chat/abort', { method: 'POST', body: JSON.stringify({}) });
+    } catch (err) {
+      this.notify(err instanceof Error ? err.message : 'Failed to abort turn', 'error');
     } finally {
       this.turnActive = false;
       this.activeTurnId = '';
+      this.finishingTurn = false;
       this.pendingApprovals = [];
       this.stopTurnWatchdog();
       this.timeline = this.timeline.map((m) => (m.streaming ? { ...m, streaming: false } : m));
@@ -600,59 +778,85 @@ class TetherStore {
   }
 
   async compactNow() {
-    const res = await apiFetch<{ condensed: boolean; condensed_count: number; remaining_count: number; reason?: string }>(
-      '/api/v1/chat/compact',
-      { method: 'POST', body: JSON.stringify({ force: true }) }
-    );
-    if (res.condensed) {
-      this.notify(`Condensed ${res.condensed_count} events (${res.remaining_count} remaining)`, 'success');
-      await this.refreshTokens();
-      if (this.activeThreadId) await this.loadThreadEvents(this.activeThreadId);
-    } else {
-      this.notify('Conversation is already compact', 'info');
+    try {
+      const res = await apiFetch<{ condensed: boolean; condensed_count: number; remaining_count: number; reason?: string }>(
+        '/api/v1/chat/compact',
+        { method: 'POST', body: JSON.stringify({ force: true }) }
+      );
+      if (res.condensed) {
+        this.notify(`Condensed ${res.condensed_count} events (${res.remaining_count} remaining)`, 'success');
+        await this.refreshTokens();
+        if (this.activeThreadId) await this.loadThreadEvents(this.activeThreadId, true);
+      } else {
+        this.notify('Conversation is already compact', 'info');
+      }
+    } catch (err) {
+      this.notify(err instanceof Error ? err.message : 'Compaction failed', 'error');
     }
   }
 
   openApprovalHub(filter: 'all' | string = 'all') {
+    this.closePopovers();
     this.approvalHubFilter = filter;
     this.approvalHubOpen = true;
   }
 
-  async refreshApprovals() {
+  async refreshApprovals(forceTurnSync = false) {
     const res = await apiFetch<{
       turn_active: boolean;
       active_turn_id: string;
       pending_approvals: PendingApproval[];
     }>('/api/v1/chat/approvals').catch(() => null);
     if (res) {
-      this.turnActive = res.turn_active;
-      this.activeTurnId = res.active_turn_id ?? '';
+      if (forceTurnSync || (this.dispatchingCount === 0 && !this.finishingTurn)) {
+        this.turnActive = res.turn_active;
+        this.activeTurnId = res.active_turn_id ?? '';
+      }
       this.pendingApprovals = res.pending_approvals ?? [];
     }
   }
 
   async submitApproval(id: string, verdict: 'once' | 'folder' | 'session' | 'reject', reason = '') {
-    await apiFetch('/api/v1/chat/approval', {
-      method: 'POST',
-      body: JSON.stringify({ id, verdict, reason }),
-    });
-    this.pendingApprovals = this.pendingApprovals.filter((p) => p.id !== id);
+    try {
+      await apiFetch('/api/v1/chat/approval', {
+        method: 'POST',
+        body: JSON.stringify({ id, verdict, reason }),
+      });
+      this.pendingApprovals = this.pendingApprovals.filter((p) => p.id !== id);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        await this.refreshApprovals();
+        this.notify('Approval already resolved or expired', 'info');
+        return;
+      }
+      throw err;
+    }
   }
 
   async submitBatchApprovals(
     verdict: 'once' | 'folder' | 'session' | 'reject',
     options: { ids?: string[]; all?: boolean; actorId?: string; reason?: string } = {}
   ) {
-    const res = await apiFetch<{ ok: boolean; ids?: string[]; count?: number }>('/api/v1/chat/approval', {
-      method: 'POST',
-      body: JSON.stringify({
-        ids: options.ids,
-        all: options.all ?? false,
-        actor_id: options.actorId ?? '',
-        verdict,
-        reason: options.reason ?? '',
-      }),
-    });
+    let res: { ok: boolean; ids?: string[]; count?: number };
+    try {
+      res = await apiFetch<{ ok: boolean; ids?: string[]; count?: number }>('/api/v1/chat/approval', {
+        method: 'POST',
+        body: JSON.stringify({
+          ids: options.ids,
+          all: options.all ?? false,
+          actor_id: options.actorId ?? '',
+          verdict,
+          reason: options.reason ?? '',
+        }),
+      });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        await this.refreshApprovals();
+        this.notify('Approvals already resolved or expired', 'info');
+        return;
+      }
+      throw err;
+    }
     const removed = new Set(res.ids ?? options.ids ?? []);
     if (options.all && !options.actorId) {
       this.pendingApprovals = [];
@@ -696,20 +900,28 @@ class TetherStore {
   }
 
   async promoteBtw(question: string, answer: string) {
-    await apiFetch('/api/v1/chat/btw/promote', {
-      method: 'POST',
-      body: JSON.stringify({ question, answer }),
-    });
-    this.notify('Promoted /btw Q&A to Main thread tail', 'success');
-    if (this.activeThreadId) await this.loadThreadEvents(this.activeThreadId);
+    try {
+      await apiFetch('/api/v1/chat/btw/promote', {
+        method: 'POST',
+        body: JSON.stringify({ question, answer }),
+      });
+      this.notify('Promoted /btw Q&A to Main thread tail', 'success');
+      if (this.activeThreadId) await this.loadThreadEvents(this.activeThreadId, true);
+    } catch (err) {
+      this.notify(err instanceof Error ? err.message : 'Failed to promote /btw note', 'error');
+    }
   }
 
   async pinBtw(topic: string, decision: string, reason = '') {
-    await apiFetch('/api/v1/chat/btw/pin', {
-      method: 'POST',
-      body: JSON.stringify({ topic: topic || 'btw', decision, reason }),
-    });
-    this.notify('Pinned decision to .tether/session.db', 'success');
+    try {
+      await apiFetch('/api/v1/chat/btw/pin', {
+        method: 'POST',
+        body: JSON.stringify({ topic: topic || 'btw', decision, reason }),
+      });
+      this.notify('Pinned decision to .tether/session.db', 'success');
+    } catch (err) {
+      this.notify(err instanceof Error ? err.message : 'Failed to pin decision', 'error');
+    }
   }
 
   async openProject(path: string, init: boolean) {
@@ -717,8 +929,19 @@ class TetherStore {
       method: 'POST',
       body: JSON.stringify({ path, init }),
     });
+    this.stopTurnWatchdog();
     this.project = proj;
     this.mode = proj.mode;
+    this.timeline = [];
+    this.queuedPrompts = [];
+    this.pendingApprovals = [];
+    this.btwHistory = [];
+    this.btwUsage = null;
+    this.crewStreams = {};
+    this.chatSubTab = 'main';
+    this.turnActive = false;
+    this.activeTurnId = '';
+    this.finishingTurn = false;
     this.waterfall = [];
     this.prevMainCalls = 0;
     this.prevMainCached = 0;
@@ -746,7 +969,7 @@ class TetherStore {
         pending_approvals?: PendingApproval[];
       }>(ev.data);
       if (d) {
-        if (typeof d.turn_active === 'boolean') {
+        if (typeof d.turn_active === 'boolean' && this.dispatchingCount === 0 && !this.finishingTurn) {
           this.turnActive = d.turn_active;
           if (d.turn_active) {
             this.startTurnWatchdog();
@@ -754,18 +977,15 @@ class TetherStore {
             this.stopTurnWatchdog();
           }
         }
-        if (typeof d.active_turn_id === 'string') {
+        if (typeof d.active_turn_id === 'string' && this.dispatchingCount === 0 && !this.finishingTurn) {
           this.activeTurnId = d.active_turn_id;
         }
         if (Array.isArray(d.pending_approvals)) {
           this.pendingApprovals = d.pending_approvals;
         }
-        if (wasActive && d.turn_active === false && this.dispatchingCount === 0) {
+        if (wasActive && d.turn_active === false && this.dispatchingCount === 0 && !this.finishingTurn) {
           this.timeline = this.timeline.map((m) => (m.streaming ? { ...m, streaming: false } : m));
-          if (this.activeThreadId) {
-            await this.loadThreadEvents(this.activeThreadId).catch(() => {});
-          }
-          await this.flushNextQueuedPrompt();
+          await this.finishActiveTurn(this.activeThreadId, true);
         }
       }
     });
@@ -777,6 +997,8 @@ class TetherStore {
     es.addEventListener('chat.delta', (ev) => {
       const d = safeJSON<{ thread_id?: string; turn_id?: string; kind?: string; text?: string }>(ev.data);
       if (!d) return;
+      if (d.thread_id && this.activeThreadId && d.thread_id !== this.activeThreadId) return;
+      if (d.turn_id && this.activeTurnId && d.turn_id !== this.activeTurnId) return;
       const tid = d.turn_id || this.activeTurnId || 'live';
       const streamId = `stream-${tid}`;
       const existingIdx = this.timeline.findIndex((m) => m.id === streamId);
@@ -818,63 +1040,52 @@ class TetherStore {
 
     es.addEventListener('chat.done', async (ev) => {
       const d = safeJSON<{ thread_id?: string; turn_id?: string; reply?: string }>(ev.data);
-      const streamId = `stream-${d?.turn_id || this.activeTurnId || 'live'}`;
-      const idx = this.timeline.findIndex((m) => m.id === streamId);
-      if (idx >= 0) {
-        const finalText = this.timeline[idx].content || d?.reply || '';
-        this.timeline[idx] = {
-          ...this.timeline[idx],
-          content: finalText,
-          streaming: false,
-          clarifications: extractClarificationQuestions(finalText),
-        };
-      } else if (d?.reply) {
-        this.timeline = [
-          ...this.timeline,
-          {
-            id: `done-${++this.timelineSeq}`,
-            kind: 'assistant',
-            role: 'assistant',
-            content: d.reply,
-            clarifications: extractClarificationQuestions(d.reply),
-          },
-        ];
-      }
-
-      this.turnActive = false;
-      this.activeTurnId = '';
-      this.stopTurnWatchdog();
-      try {
-        await Promise.all([this.refreshTokens(), this.refreshCrews(), this.refreshThreads()]);
-        if (this.activeThreadId) {
-          // Reload persisted thread events cleanly so tool calls & condensed history align 1-to-1
-          await this.loadThreadEvents(this.activeThreadId);
+      if (d?.turn_id && this.activeTurnId && d.turn_id !== this.activeTurnId) return;
+      const finishedThreadId = d?.thread_id || this.activeThreadId;
+      if (!d?.thread_id || d.thread_id === this.activeThreadId) {
+        const streamId = `stream-${d?.turn_id || this.activeTurnId || 'live'}`;
+        const idx = this.timeline.findIndex((m) => m.id === streamId);
+        if (idx >= 0) {
+          const finalText = this.timeline[idx].content || d?.reply || '';
+          this.timeline[idx] = {
+            ...this.timeline[idx],
+            content: finalText,
+            streaming: false,
+            clarifications: extractClarificationQuestions(finalText),
+          };
+        } else if (d?.reply) {
+          this.timeline = [
+            ...this.timeline,
+            {
+              id: `done-${++this.timelineSeq}`,
+              kind: 'assistant',
+              role: 'assistant',
+              content: d.reply,
+              clarifications: extractClarificationQuestions(d.reply),
+            },
+          ];
         }
-      } catch {
-        // Non-fatal refresh error; never block queued follow-up prompts
       }
-      await this.flushNextQueuedPrompt();
+      await this.finishActiveTurn(finishedThreadId, true);
     });
 
     es.addEventListener('chat.error', async (ev) => {
-      const d = safeJSON<{ turn_id?: string; error?: string }>(ev.data);
-      const streamId = `stream-${d?.turn_id || this.activeTurnId || 'live'}`;
-      this.timeline = this.timeline.map((m) => (m.id === streamId ? { ...m, streaming: false } : m));
-      this.timeline = [
-        ...this.timeline,
-        {
-          id: `err-${++this.timelineSeq}`,
-          kind: 'error',
-          content: d?.error || 'Turn failed',
-        },
-      ];
-      this.turnActive = false;
-      this.activeTurnId = '';
-      this.stopTurnWatchdog();
-      await this.refreshTokens().catch(() => {});
-      if (!this.abortedByUser && this.queuedPrompts.length > 0) {
-        await this.flushNextQueuedPrompt();
+      const d = safeJSON<{ thread_id?: string; turn_id?: string; error?: string }>(ev.data);
+      if (d?.turn_id && this.activeTurnId && d.turn_id !== this.activeTurnId) return;
+      const finishedThreadId = d?.thread_id || this.activeThreadId;
+      if (!d?.thread_id || d.thread_id === this.activeThreadId) {
+        const streamId = `stream-${d?.turn_id || this.activeTurnId || 'live'}`;
+        this.timeline = this.timeline.map((m) => (m.id === streamId ? { ...m, streaming: false } : m));
+        this.timeline = [
+          ...this.timeline,
+          {
+            id: `err-${++this.timelineSeq}`,
+            kind: 'error',
+            content: d?.error || 'Turn failed',
+          },
+        ];
       }
+      await this.finishActiveTurn(finishedThreadId, !this.abortedByUser && this.queuedPrompts.length > 0);
     });
 
     for (const noticeKind of ['keys.switched', 'stream.retry_reset', 'stuck_detection'] as const) {
@@ -900,7 +1111,7 @@ class TetherStore {
         {
           id: `condense-${++this.timelineSeq}`,
           kind: 'condensation',
-          noticeKind: `EpisodicCondenser (${d?.condensed_count ?? 0} → ${d?.remaining_count ?? 0}, ${d?.reason ?? 'auto'})`,
+          noticeKind: `Context compacted (${d?.condensed_count ?? 0} → ${d?.remaining_count ?? 0} messages)`,
           content: d?.summary ?? '',
         },
       ];
@@ -952,8 +1163,9 @@ class TetherStore {
       await Promise.all([this.refreshCrews(), this.refreshMounts()]);
     });
 
-    es.addEventListener('diff.updated', () => {
+    es.addEventListener('diff.updated', async () => {
       this.diffsVersion++;
+      await this.refreshDiffs();
     });
 
     es.addEventListener('todo.updated', async () => {

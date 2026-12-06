@@ -1,12 +1,17 @@
 package hooks
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/crossparties/tether/internal/core"
 	"github.com/crossparties/tether/internal/mount"
@@ -127,6 +132,220 @@ func (h *Handler) captureBeforeWrite(filePath string) {
 	}
 	if err := h.snapshot.Capture(turn, filePath); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: could not snapshot %s: %v\n", filePath, err)
+	}
+}
+
+func isShellTool(name string) bool {
+	switch name {
+	case "run_command", "bash", "sh", "shell", "exec":
+		return true
+	}
+	return false
+}
+
+const (
+	maxHookShellSubdirFiles = 200
+	maxHookShellFileBytes   = 4 << 20
+)
+
+func (h *Handler) captureBeforeShell(command string) {
+	if strings.TrimSpace(command) == "" || h.snapshot == nil || h.engine == nil {
+		return
+	}
+	turn, err := h.engine.GetProjectSetting("current_turn")
+	if err != nil || strings.TrimSpace(turn) == "" {
+		return
+	}
+	turn = strings.TrimSpace(turn)
+	if okRO, _ := safety.IsReadOnlyCommand(command); okRO {
+		return
+	}
+
+	m := h.mountEngine()
+	mode := h.activeMode()
+	ws := h.engine.Workspace
+	if ws == "" {
+		ws = "."
+	}
+
+	candidates, redirTargets := extractHookShellCandidates(command)
+	for _, target := range redirTargets {
+		d := m.AuthorizePath(target, mount.OpWrite, mode)
+		if !d.Allowed || d.IsDir {
+			continue
+		}
+		if err := h.snapshot.Capture(turn, d.CanonicalPath); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not snapshot %s: %v\n", target, err)
+		}
+	}
+
+	for _, tok := range candidates {
+		d := m.AuthorizePath(tok, mount.OpWrite, mode)
+		if !d.Allowed {
+			continue
+		}
+		if !d.IsMissing && !d.IsDir {
+			if info, serr := os.Stat(d.CanonicalPath); serr == nil && info.Mode().IsRegular() && info.Size() <= maxHookShellFileBytes {
+				if err := h.snapshot.Capture(turn, d.CanonicalPath); err != nil {
+					fmt.Fprintf(os.Stderr, "warning: could not snapshot %s: %v\n", tok, err)
+				}
+			}
+			continue
+		}
+		if !d.IsMissing && d.IsDir && d.RelPath != "." {
+			captured := 0
+			_ = filepath.WalkDir(d.CanonicalPath, func(p string, entry fs.DirEntry, werr error) error {
+				if werr != nil || captured >= maxHookShellSubdirFiles {
+					return filepath.SkipDir
+				}
+				if entry.Type()&fs.ModeSymlink != 0 {
+					if entry.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				if entry.IsDir() {
+					if entry.Name() == ".git" || entry.Name() == ".tether" {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				if !entry.Type().IsRegular() {
+					return nil
+				}
+				info, ierr := entry.Info()
+				if ierr != nil || info.Size() > maxHookShellFileBytes {
+					return nil
+				}
+				fd := m.AuthorizePath(p, mount.OpWrite, mode)
+				if !fd.Allowed || fd.IsDir {
+					return nil
+				}
+				if err := h.snapshot.Capture(turn, fd.CanonicalPath); err == nil {
+					captured++
+				}
+				return nil
+			})
+		}
+	}
+
+	if looksLikeGitResetOrCheckout(command) {
+		h.captureGitDirtyFiles(turn, ws, m, mode)
+	}
+}
+
+func extractHookShellCandidates(cmd string) (candidates []string, redirTargets []string) {
+	fields := splitShellArgsLoose(cmd)
+	expectRedir := false
+	for _, f := range fields {
+		if expectRedir {
+			redirTargets = append(redirTargets, f)
+			expectRedir = false
+			continue
+		}
+		if f == ">" || f == ">>" || f == "1>" || f == "1>>" || f == "2>" || f == "2>>" || f == "&>" || f == "&>>" {
+			expectRedir = true
+			continue
+		}
+		if strings.HasPrefix(f, ">>") && len(f) > 2 {
+			redirTargets = append(redirTargets, f[2:])
+			continue
+		}
+		if strings.HasPrefix(f, ">") && len(f) > 1 && f[1] != '&' {
+			redirTargets = append(redirTargets, f[1:])
+			continue
+		}
+		if strings.HasPrefix(f, "-") {
+			if _, val, ok := strings.Cut(f, "="); ok && val != "" {
+				candidates = append(candidates, val)
+			}
+			continue
+		}
+		if f == "&&" || f == "||" || f == ";" || f == "|" || f == "--" || f == "." || f == ".." {
+			continue
+		}
+		candidates = append(candidates, f)
+	}
+	return candidates, redirTargets
+}
+
+func splitShellArgsLoose(cmd string) []string {
+	var out []string
+	var cur strings.Builder
+	inSingle, inDouble, escaped := false, false, false
+	flush := func() {
+		if cur.Len() > 0 {
+			out = append(out, cur.String())
+			cur.Reset()
+		}
+	}
+	for i := 0; i < len(cmd); i++ {
+		c := cmd[i]
+		if escaped {
+			cur.WriteByte(c)
+			escaped = false
+			continue
+		}
+		if c == '\\' && !inSingle {
+			escaped = true
+			continue
+		}
+		if c == '\'' && !inDouble {
+			inSingle = !inSingle
+			continue
+		}
+		if c == '"' && !inSingle {
+			inDouble = !inDouble
+			continue
+		}
+		if !inSingle && !inDouble && (c == ' ' || c == '\t' || c == '\n' || c == ';') {
+			flush()
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	flush()
+	return out
+}
+
+func looksLikeGitResetOrCheckout(cmd string) bool {
+	low := strings.ToLower(cmd)
+	if !strings.Contains(low, "git") {
+		return false
+	}
+	return strings.Contains(low, "checkout") || strings.Contains(low, "restore") ||
+		strings.Contains(low, "reset") || strings.Contains(low, "clean")
+}
+
+func (h *Handler) captureGitDirtyFiles(turn, ws string, m *mount.Engine, mode string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "git", "-C", ws, "status", "--porcelain", "-uall").Output()
+	if err != nil {
+		return
+	}
+	for line := range strings.SplitSeq(string(out), "\n") {
+		line = strings.TrimRight(line, "\r")
+		if len(line) <= 3 {
+			continue
+		}
+		rawPath := line[3:]
+		if _, after, ok := strings.Cut(rawPath, " -> "); ok {
+			rawPath = after
+		}
+		rawPath = strings.Trim(rawPath, `"`)
+		if rawPath == "" {
+			continue
+		}
+		d := m.AuthorizePath(rawPath, mount.OpWrite, mode)
+		if !d.Allowed || d.IsMissing || d.IsDir {
+			continue
+		}
+		info, serr := os.Stat(d.CanonicalPath)
+		if serr != nil || !info.Mode().IsRegular() || info.Size() > maxHookShellFileBytes {
+			continue
+		}
+		_ = h.snapshot.Capture(turn, d.CanonicalPath)
 	}
 }
 
@@ -490,41 +709,33 @@ func (h *Handler) handlePreToolUse(input HookInput) HookOutput {
 		}
 	}
 
-	// 2. Planning Mode shell guardrails
-	if mode == "plan" {
-
-		// Shell mutative command risk tiering
-		if toolName == "run_command" || toolName == "bash" || toolName == "sh" || toolName == "shell" || toolName == "exec" {
-			if okRO, _ := safety.IsReadOnlyCommand(command); !okRO {
-				if okVal, _ := safety.IsValidationCommand(command); !okVal {
-					sanitized := sanitizeRedirections(strings.ToLower(command))
-					mutativeSignals := []string{">", ">>", "sed -i", "rm ", "mv ", "git checkout", "git reset", "git push"}
-					for _, sig := range mutativeSignals {
-						if strings.Contains(sanitized, sig) {
-							return HookOutput{
-								Decision: "deny",
-								Reason:   fmt.Sprintf("Tether Guard: Mutative shell operation '%s' blocked in PLAN mode. Allowed: write plans to docs/. To unlock: run 'tether mode code' or call MCP mode_set(mode=\"code\").", sig),
-							}
-						}
-					}
+	// 2. Planning & Review Mode shell guardrails (aligned with argv analyzer)
+	if (mode == "plan" || mode == "review") && isShellTool(toolName) {
+		okRO, _ := safety.IsReadOnlyCommand(command)
+		okVal, _ := safety.IsValidationCommand(command)
+		if !okRO && !okVal {
+			if mode == "review" {
+				return HookOutput{
+					Decision: "deny",
+					Reason:   "Tether Guard: Mutative shell operation blocked in REVIEW mode (read-only).",
 				}
+			}
+			return HookOutput{
+				Decision: "deny",
+				Reason:   "Tether Guard: Mutative or non-validation shell operation blocked in PLAN mode. Allowed: read-only inspection, validation (e.g. go test), or writing plans to .tether/PLAN.md, docs/, and .agents/. To unlock: run 'tether mode code' or call MCP mode_set(mode=\"code\").",
 			}
 		}
 	}
 
 	// 3. Code Mode:
-	// Snapshot file writes first so the turn can be undone without git.
+	// Snapshot file writes and shell targets first so the turn can be undone without git.
 	if isWriteTool(toolName) {
 		h.captureBeforeWrite(filePath)
 	}
-	return HookOutput{Decision: "allow", Reason: "Tether: main agent authorized"}
-}
-
-func sanitizeRedirections(cmd string) string {
-	for _, r := range []string{"2>&1", "2>/dev/null", "2> /dev/null", "1>/dev/null", "1> /dev/null", ">/dev/null", "> /dev/null"} {
-		cmd = strings.ReplaceAll(cmd, r, "")
+	if isShellTool(toolName) {
+		h.captureBeforeShell(command)
 	}
-	return cmd
+	return HookOutput{Decision: "allow", Reason: "Tether: main agent authorized"}
 }
 
 // handlePostToolUse logs tool usage + tracks modified files to session
@@ -532,6 +743,12 @@ func (h *Handler) handlePostToolUse(input HookInput) HookOutput {
 	toolName, _, filePath := input.Normalized()
 	if toolName == "" {
 		return HookOutput{}
+	}
+
+	if isShellTool(toolName) && h.snapshot != nil && h.engine != nil {
+		if turn, err := h.engine.GetProjectSetting("current_turn"); err == nil && strings.TrimSpace(turn) != "" {
+			_ = h.snapshot.RefreshTurnPostHashes(strings.TrimSpace(turn))
+		}
 	}
 
 	agent := input.AgentType

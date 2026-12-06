@@ -10,6 +10,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/crossparties/tether/internal/core"
 	"github.com/crossparties/tether/internal/mount"
@@ -1550,7 +1552,28 @@ func EvaluateSerenaSuggestionWithRegistry(reg *ClientRegistry, mode string, isCr
 	return sugg
 }
 
+type sourceCountCacheEntry struct {
+	total        int
+	goCount      int
+	nonGoCount   int
+	topNonGoLang string
+	at           time.Time
+}
+
+var (
+	sourceCountCacheMu sync.Mutex
+	sourceCountCache   = make(map[string]sourceCountCacheEntry)
+)
+
 func countEligibleSourceFiles(workspace string) (total int, goCount int, nonGoCount int, topNonGoLang string) {
+	wsKey := filepath.Clean(workspace)
+	sourceCountCacheMu.Lock()
+	if cached, ok := sourceCountCache[wsKey]; ok && time.Since(cached.at) < 10*time.Second {
+		sourceCountCacheMu.Unlock()
+		return cached.total, cached.goCount, cached.nonGoCount, cached.topNonGoLang
+	}
+	sourceCountCacheMu.Unlock()
+
 	m := mount.NewEngine(workspace)
 	langCounts := make(map[string]int)
 
@@ -1570,6 +1593,9 @@ func countEligibleSourceFiles(workspace string) (total int, goCount int, nonGoCo
 			}
 			name := d.Name()
 			if name == ".git" || name == ".tether" || strings.HasPrefix(name, ".") || mount.IsDefaultSkipDirName(name) {
+				return filepath.SkipDir
+			}
+			if relDir, err := filepath.Rel(workspace, path); err == nil && m.ShouldSkipDir(filepath.ToSlash(relDir)) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -1604,6 +1630,15 @@ func countEligibleSourceFiles(workspace string) (total int, goCount int, nonGoCo
 			topNonGoLang = lang
 		}
 	}
+	sourceCountCacheMu.Lock()
+	sourceCountCache[wsKey] = sourceCountCacheEntry{
+		total:        total,
+		goCount:      goCount,
+		nonGoCount:   nonGoCount,
+		topNonGoLang: topNonGoLang,
+		at:           time.Now(),
+	}
+	sourceCountCacheMu.Unlock()
 	return total, goCount, nonGoCount, topNonGoLang
 }
 

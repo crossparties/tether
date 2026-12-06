@@ -18,6 +18,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/crossparties/tether/internal/mcp"
 	"github.com/crossparties/tether/internal/safety"
@@ -58,11 +59,15 @@ var approvalOptions = []approvalOption{
 // Both paths return the same verdict and both share scanner with the chat loop,
 // so a piped answer still lands in the order the user typed it.
 func newAsker(out io.Writer, scanner *bufio.Scanner) func(mcp.Decision) (mcp.Verdict, bool) {
+	var promptMu sync.Mutex
 	return func(d mcp.Decision) (mcp.Verdict, bool) {
+		promptMu.Lock()
+		defer promptMu.Unlock()
+
 		// PRD §3.6 Tier-1 Low-Risk Auto-Approval: read-only inspection commands
 		// (date, ls, pwd, git status, git diff, etc.) are auto-approved by Main Agent
-		// with a non-blocking green log line.
-		if d.Tool == "run_command" {
+		// with a non-blocking green log line unless ForceAsk requires human consent.
+		if d.Tool == "run_command" && !d.ForceAsk {
 			if ok, reason := safety.IsReadOnlyCommand(d.Command); ok {
 				fmt.Fprintf(out, "  %s %s\n", ui.Success("✓ [Auto-Approved]"), ui.Dim(reason))
 				return mcp.VerdictOnce, true

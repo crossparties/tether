@@ -135,6 +135,17 @@ func (s *Server) prepareMutation(tool string, args json.RawMessage) (mut *mutati
 		if ok, reason := safety.CheckShellCommandWithMount(cmd, s.workspace(), s.shellAuthorizer()); !ok {
 			return nil, reason, ""
 		}
+		mode := s.mode()
+		if mode == "plan" || mode == "review" {
+			okRO, _ := safety.IsReadOnlyCommand(cmd)
+			okVal, _ := safety.IsValidationCommand(cmd)
+			if !okRO && !okVal {
+				if mode == "review" {
+					return nil, "Tether Guard: Mutating shell command blocked in REVIEW mode (read-only).", ""
+				}
+				return nil, "Tether Guard: Mutative or non-validation shell command blocked in PLAN mode. Allowed: read-only inspection, validation (e.g. go test), or writing plans to .tether/PLAN.md, docs/, and .agents/. To unlock: run 'tether mode code' or call MCP mode_set(mode=\"code\").", ""
+			}
+		}
 		ws := s.workspace()
 		return &mutation{
 			tool:    tool,
@@ -164,7 +175,8 @@ func (s *Server) authorizeMutation(m *mutation) string {
 		}
 		return fmt.Sprintf("Tether Guard: read-only crew cannot mutate via %s.", m.tool)
 	}
-	if s.approvesAll() {
+	isDest, _ := m.isDestructiveCommand()
+	if s.approvesAll() && !isDest {
 		return ""
 	}
 	dec := s.mutationDecision(m)
@@ -172,7 +184,21 @@ func (s *Server) authorizeMutation(m *mutation) string {
 	// Shell commands are authorized by command grants, never by path grants:
 	// saying "you may write in ./internal" must not imply "you may run rm there".
 	if m.command != "" {
-		if dec.ForceAsk {
+		if isDest {
+			if s.forcesAskWrites() {
+				if s.hasForceAskExactCommand(m.command, true) {
+					return ""
+				}
+				return s.gate(m)
+			}
+			if s.engine != nil {
+				if ok, err := s.engine.HasExactCommandGrant(m.command, true); err == nil && ok {
+					return ""
+				}
+			}
+			return s.gate(m)
+		}
+		if s.forcesAskWrites() && dec.ForceAsk {
 			if s.hasForceAskGrant(m) {
 				return ""
 			}
@@ -189,7 +215,7 @@ func (s *Server) authorizeMutation(m *mutation) string {
 		return s.gate(m)
 	}
 
-	if dec.ForceAsk {
+	if s.forcesAskWrites() && dec.ForceAsk {
 		if s.hasForceAskGrant(m) {
 			return ""
 		}
@@ -234,8 +260,10 @@ func (s *Server) hasForceAskGrant(m *mutation) bool {
 		if s.forceAskGrants["cmd:"+m.command] {
 			return true
 		}
-		if prefix := commandPrefix(m.command); prefix != "" && s.forceAskGrants["cmd_prefix:"+prefix] {
-			return true
+		if !core.CommandHasShellComposition(m.command) {
+			if prefix := commandPrefix(m.command); prefix != "" && s.forceAskGrants["cmd_prefix:"+prefix] {
+				return true
+			}
 		}
 		return false
 	}
@@ -259,10 +287,38 @@ func (s *Server) hasForceAskGrant(m *mutation) bool {
 	return s.forceAskGrants["dir:."]
 }
 
+func (m *mutation) isDestructiveCommand() (bool, string) {
+	if m == nil || m.command == "" {
+		return false, ""
+	}
+	return safety.IsDestructiveCommand(m.command)
+}
+
+func (s *Server) hasForceAskExactCommand(cmd string, consume bool) bool {
+	if cmd == "" {
+		return false
+	}
+	s.askMu.Lock()
+	defer s.askMu.Unlock()
+	if len(s.forceAskGrants) == 0 {
+		return false
+	}
+	key := "cmd:" + cmd
+	ok := s.forceAskGrants[key]
+	if ok && consume {
+		delete(s.forceAskGrants, key)
+	}
+	return ok
+}
+
 func (s *Server) mutationDecision(m *mutation) Decision {
 	dec := m.decision()
 	dec.ActorID, dec.ActorName = s.ActorIdentity()
-	if s.forcesAskWrites() {
+	if isDest, _ := m.isDestructiveCommand(); isDest {
+		dec.ForceAsk = true
+	} else if m.accessMode == mount.AccessGuarded {
+		dec.ForceAsk = true
+	} else if s.forcesAskWrites() {
 		if m.command == "" {
 			dec.ForceAsk = true
 		} else if ok, _ := safety.IsReadOnlyCommand(m.command); !ok {
@@ -281,7 +337,8 @@ func (s *Server) PreflightMutation(tool string, args json.RawMessage, batchID st
 	if secErr != "" || paramErr != "" || mut == nil {
 		return "", false
 	}
-	if s.IsReadOnly() || s.approvesAll() {
+	isDest, _ := mut.isDestructiveCommand()
+	if s.IsReadOnly() || (s.approvesAll() && !isDest) {
 		return "", false
 	}
 	dec := s.mutationDecision(mut)
@@ -290,13 +347,23 @@ func (s *Server) PreflightMutation(tool string, args json.RawMessage, batchID st
 	dec.BatchTotal = batchTotal
 
 	if mut.command != "" {
-		if dec.ForceAsk {
+		if isDest {
+			if s.forcesAskWrites() {
+				if s.hasForceAskExactCommand(mut.command, false) {
+					return "", false
+				}
+			} else if s.engine != nil {
+				if ok, err := s.engine.HasExactCommandGrant(mut.command, false); err == nil && ok {
+					return "", false
+				}
+			}
+		} else if s.forcesAskWrites() && dec.ForceAsk {
 			if s.hasForceAskGrant(mut) {
 				return "", false
 			}
 		} else {
 			if s.engine != nil {
-				if ok, err := s.engine.HasCommandGrant(mut.command); err == nil && ok {
+				if ok, err := s.engine.HasCommandGrantPeek(mut.command); err == nil && ok {
 					return "", false
 				}
 			}
@@ -305,7 +372,7 @@ func (s *Server) PreflightMutation(tool string, args json.RawMessage, batchID st
 			}
 		}
 	} else {
-		if dec.ForceAsk {
+		if s.forcesAskWrites() && dec.ForceAsk {
 			if s.hasForceAskGrant(mut) {
 				return "", false
 			}
@@ -345,7 +412,8 @@ func (s *Server) gate(m *mutation) string {
 	if s.IsReadOnly() {
 		return fmt.Sprintf("Tether Guard: read-only crew cannot mutate via %s.", m.tool)
 	}
-	if s.approvesAll() {
+	isDest, _ := m.isDestructiveCommand()
+	if s.approvesAll() && !isDest {
 		// The user chose "approve everything": apply without asking.
 		return ""
 	}
@@ -397,6 +465,7 @@ func (m *mutation) decision() Decision {
 // applyVerdict records the user's answer as a grant and explains it in the
 // tool result, so the model knows the retry will go through.
 func (s *Server) applyVerdict(m *mutation, v Verdict, reason string) string {
+	isDest, _ := m.isDestructiveCommand()
 	switch v {
 	case VerdictSession:
 		// Blanket approval lives on the server, not in the asker: the real asker
@@ -405,10 +474,30 @@ func (s *Server) applyVerdict(m *mutation, v Verdict, reason string) string {
 		s.askMu.Lock()
 		s.approveAll = true
 		s.askMu.Unlock()
+		if isDest && m.command != "" {
+			s.recordForceAskGrant("cmd:" + m.command)
+			if s.engine != nil {
+				if err := s.engine.AddCommandGrant(m.command, false); err != nil {
+					return fmt.Sprintf("error recording approval: %v", err)
+				}
+			}
+			return fmt.Sprintf("Approved non-destructive changes for the rest of this session; destructive command %q is approved once only.\nRepeat the original tool call to run it.",
+				m.command)
+		}
 		return "Approved for the rest of this session. Every change will be applied without asking.\n" +
 			"Repeat the original tool call to apply this change."
 	case VerdictFolder:
 		if m.command != "" {
+			if isDest {
+				s.recordForceAskGrant("cmd:" + m.command)
+				if s.engine != nil {
+					if err := s.engine.AddCommandGrant(m.command, false); err != nil {
+						return fmt.Sprintf("error recording approval: %v", err)
+					}
+				}
+				return fmt.Sprintf("Approved once: destructive command %q cannot use a prefix grant and may run once until %s.\nRepeat the original tool call to run it.",
+					m.command, core.GrantExpiryHint())
+			}
 			prefix := commandPrefix(m.command)
 			s.recordForceAskGrant("cmd_prefix:" + prefix)
 			if err := s.engine.AddCommandGrant(prefix, true); err != nil {
@@ -437,8 +526,10 @@ func (s *Server) applyVerdict(m *mutation, v Verdict, reason string) string {
 	default: // VerdictOnce
 		if m.command != "" {
 			s.recordForceAskGrant("cmd:" + m.command)
-			if err := s.engine.AddCommandGrant(m.command, false); err != nil {
-				return fmt.Sprintf("error recording approval: %v", err)
+			if s.engine != nil {
+				if err := s.engine.AddCommandGrant(m.command, false); err != nil {
+					return fmt.Sprintf("error recording approval: %v", err)
+				}
 			}
 			return fmt.Sprintf("Approved: %q may run until %s.\nRepeat the original tool call to run it.",
 				m.command, core.GrantExpiryHint())
@@ -524,16 +615,22 @@ func (s *Server) approvalRequest(m *mutation) string {
 		fmt.Fprintf(&b, "\"approve this folder\" covers every file under %q until it expires,\n", dir)
 		b.WriteString("so later changes there will not ask again.\n")
 	} else if m.command != "" {
-		// A shell command cannot be approved by path, so it needs its own
-		// grant kinds. Say exactly what to call: the old message here told the
-		// user to approve "for this session" without claiming a tool that
-		// could actually do it, which left the agent permanently blocked.
-		prefix := commandPrefix(m.command)
-		b.WriteString("To proceed, the user must choose one:\n")
-		fmt.Fprintf(&b, "  approve this command once:   approve_change(path=%q)\n", m.command)
-		fmt.Fprintf(&b, "  allow every %q command:      approve_change(path=%q, scope=\"all\")\n\n", prefix, prefix)
-		b.WriteString("A command grant only authorizes shell commands; it never authorizes\n")
-		b.WriteString("writes to files, and a file grant never authorizes shell commands.\n")
+		if isDest, _ := m.isDestructiveCommand(); isDest {
+			b.WriteString("To proceed, the user must choose one:\n")
+			fmt.Fprintf(&b, "  approve this destructive command once: approve_change(path=%q, kind=\"command\")\n\n", m.command)
+			b.WriteString("Destructive commands require exact, one-shot approval and cannot use prefix grants.\n")
+		} else {
+			// A shell command cannot be approved by path, so it needs its own
+			// grant kinds. Say exactly what to call: the old message here told the
+			// user to approve "for this session" without claiming a tool that
+			// could actually do it, which left the agent permanently blocked.
+			prefix := commandPrefix(m.command)
+			b.WriteString("To proceed, the user must choose one:\n")
+			fmt.Fprintf(&b, "  approve this command once:   approve_change(path=%q)\n", m.command)
+			fmt.Fprintf(&b, "  allow every %q command:      approve_change(path=%q, scope=\"all\")\n\n", prefix, prefix)
+			b.WriteString("A command grant only authorizes shell commands; it never authorizes\n")
+			b.WriteString("writes to files, and a file grant never authorizes shell commands.\n")
+		}
 	} else {
 		b.WriteString("This change cannot be approved because it targets no known path or command.\n")
 	}

@@ -1,28 +1,87 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
-  import ApprovalHubModal from './components/ApprovalHubModal.svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
   import AuthGate from './components/AuthGate.svelte';
-  import CommandPalette from './components/CommandPalette.svelte';
-  import ProjectPicker from './components/ProjectPicker.svelte';
+  import Icon from './components/Icon.svelte';
+  import ProviderModelFields from './components/shared/ProviderModelFields.svelte';
+  import SegmentedTabs, { type TabItem } from './components/ui/SegmentedTabs.svelte';
+  import UsageTab from './components/workbench/UsageTab.svelte';
+  import { apiFetch } from './lib/api';
   import { app } from './lib/store.svelte';
+  import type { GovernanceMode } from './lib/types';
   import ChatWorkspace from './views/ChatWorkspace.svelte';
-  import CustomizeView from './views/CustomizeView.svelte';
-  import SettingsView from './views/SettingsView.svelte';
-  import SetupView from './views/SetupView.svelte';
+
+  let quickProvider = $state('');
+  let quickModel = $state('');
+  let switchingModel = $state(false);
+
+  $effect(() => {
+    if (app.modelPopoverOpen) {
+      untrack(() => {
+        quickProvider = app.project?.provider || app.setupStatus?.active_provider || '';
+        quickModel = app.project?.model || app.setupStatus?.active_model || '';
+      });
+    }
+  });
+
+  async function applyQuickModel(e: Event) {
+    e.preventDefault();
+    if (!quickProvider || switchingModel) return;
+    switchingModel = true;
+    try {
+      await apiFetch('/api/v1/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          provider: quickProvider,
+          model: quickModel.trim() || undefined,
+        }),
+      });
+      await app.refreshStatusLight();
+      app.modelPopoverOpen = false;
+      app.notify(`Active model set to ${quickProvider}/${quickModel || 'default'}`, 'success');
+    } catch (ex) {
+      app.notify(ex instanceof Error ? ex.message : 'Failed to switch model', 'error');
+    } finally {
+      switchingModel = false;
+    }
+  }
 
   function onGlobalKeydown(e: KeyboardEvent) {
+    const activeEl = document.activeElement as HTMLElement | null;
+    const inTerminal = Boolean(activeEl?.closest('.xterm'));
+
+    if ((e.ctrlKey || e.metaKey) && e.key === '`') {
+      e.preventDefault();
+      app.closePopovers();
+      app.activeView = 'chat';
+      app.drawerOpen = true;
+      app.workbenchTab = 'terminal';
+      return;
+    }
+    if (inTerminal) {
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
+      app.closePopovers();
       app.commandPaletteOpen = !app.commandPaletteOpen;
       return;
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') {
       e.preventDefault();
+      app.closePopovers();
       app.projectPickerOpen = !app.projectPickerOpen;
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
+      e.preventDefault();
+      app.closePopovers();
+      app.activeView = 'chat';
+      app.drawerOpen = !app.drawerOpen;
       return;
     }
     if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'a') {
       e.preventDefault();
+      app.closePopovers();
       app.approvalHubOpen = !app.approvalHubOpen;
       return;
     }
@@ -42,12 +101,16 @@
         app.projectPickerOpen = false;
         return;
       }
+      if (app.usagePopoverOpen || app.modelPopoverOpen) {
+        e.preventDefault();
+        app.closePopovers();
+        return;
+      }
       if (app.btwOpen) {
         e.preventDefault();
         app.btwOpen = false;
         return;
       }
-      const activeEl = document.activeElement as HTMLElement | null;
       const isEditable =
         activeEl &&
         (activeEl.tagName === 'INPUT' ||
@@ -84,17 +147,20 @@
 
   const pressurePct = $derived(Math.round((app.tokens?.main?.context_pressure ?? 0) * 100));
   const cachePct = $derived(Math.round((app.tokens?.main?.cache_hit_ratio ?? 0) * 100));
-  const hasProviderReady = $derived(
-    (app.setupStatus?.has_global_keys ?? false) ||
-      (app.setupStatus?.keys?.length ?? 0) > 0 ||
-      (app.project?.provider || app.setupStatus?.active_provider) === 'ollama',
-  );
+  const activeProv = $derived(app.project?.provider || app.setupStatus?.active_provider || '');
+  const activeModel = $derived(app.project?.model || app.setupStatus?.active_model || '');
+  const hasProviderReady = $derived(app.hasProviderReady);
+  const modeTabs: TabItem[] = [
+    { id: 'plan', label: 'Plan', tone: 'plan', tip: 'Read-only planning: blocks code edits until you switch to Code' },
+    { id: 'code', label: 'Code', tone: 'rw', tip: 'Read-write coding with automatic Undo snapshots' },
+    { id: 'review', label: 'Review', tone: 'crew', tip: 'Read-only audit mode' },
+  ];
 </script>
 
 {#if app.bootstrapping}
   <div class="boot">
-    <span class="pill pill-main">TETHER v0.3.0</span>
-    <span>Connecting to local substrate…</span>
+    <span class="pill pill-main">Tether v0.3.0</span>
+    <span>Connecting to local workspace…</span>
   </div>
 {:else if app.authRequired}
   <AuthGate />
@@ -102,120 +168,248 @@
   <div class="shell">
     <header class="topbar">
       <div class="tb-left">
-        <span class="brand">TETHER <span class="ver">v0.3.0</span></span>
-        <button class="btn btn-sm ws-btn" onclick={() => (app.projectPickerOpen = true)} title={app.project?.workspace ?? ''}>
+        <button
+          type="button"
+          class="brand-btn"
+          onclick={() => (app.activeView = 'chat')}
+          title="Return to Main Chat"
+        >
+          <span class="brand">Tether</span>
+        </button>
+
+        <button
+          type="button"
+          class="btn btn-sm ws-btn"
+          aria-label={`Switch project folder (${wsName})`}
+          onclick={() => {
+            app.closePopovers();
+            app.projectPickerOpen = true;
+          }}
+          title={app.project?.workspace ? `Workspace: ${app.project.workspace} (Ctrl+O)` : 'Switch Workspace (Ctrl+O)'}
+        >
+          <Icon name="folder" size={14} />
           <span class="mono">{wsName}</span>
           {#if app.project?.branch}
             <span class="branch">({app.project.branch})</span>
           {/if}
-          <span class="kbd">Ctrl+O</span>
         </button>
 
-        <select
-          class="mode-pill"
-          class:plan={app.mode === 'plan'}
-          class:review={app.mode === 'review'}
+        <SegmentedTabs
+          items={modeTabs}
           value={app.mode}
-          aria-label="Governance Mode"
-          onchange={(e) => app.switchMode((e.currentTarget as HTMLSelectElement).value as 'code' | 'plan' | 'review')}
-        >
-          <option value="code">CODE</option>
-          <option value="plan">PLAN</option>
-          <option value="review">REVIEW</option>
-        </select>
+          ariaLabel="Workspace safety mode"
+          compact={true}
+          onchange={(id) => app.switchMode(id as GovernanceMode)}
+        />
 
-        {#if hasProviderReady && (app.project?.model || app.setupStatus?.active_model)}
-          <span class="model-chip mono" title="Active AI Provider & Model">
-            ✓ {app.project?.provider || app.setupStatus?.active_provider}/{app.project?.model || app.setupStatus?.active_model}
-          </span>
-        {:else}
+        {#if !hasProviderReady}
           <button
+            type="button"
             class="btn btn-sm btn-warn"
-            onclick={() => (app.activeView = 'setup')}
-            title="Belum ada API Key AI yang tersimpan — klik untuk buka Panduan Setup"
+            onclick={() => app.openSettings('models')}
+            title="Configure an AI provider key to start chatting"
           >
-            ⚠ Belum Ada API Key • Klik Setup
+            <Icon name="alert" size={14} />
+            <span>Set up AI Key</span>
           </button>
+        {:else}
+          <div class="pop-anchor">
+            <button
+              type="button"
+              class="btn btn-sm model-btn"
+              onclick={() => {
+                app.usagePopoverOpen = false;
+                app.modelPopoverOpen = !app.modelPopoverOpen;
+              }}
+              title="Switch active AI provider or model"
+            >
+              <span class="mono model-lbl">{activeProv}/{activeModel || 'default'}</span>
+              <Icon name="chevron-down" size={13} />
+            </button>
+
+            {#if app.modelPopoverOpen}
+              <form class="popover card" onsubmit={applyQuickModel}>
+                <div class="pop-head">
+                  <strong>Quick Model Switcher</strong>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-ghost"
+                    onclick={() => (app.modelPopoverOpen = false)}
+                    aria-label="Close model switcher"
+                  >
+                    <Icon name="close" size={14} />
+                  </button>
+                </div>
+                <ProviderModelFields
+                  presets={app.setupStatus?.presets ?? []}
+                  bind:provider={quickProvider}
+                  bind:model={quickModel}
+                  idPrefix="quick"
+                  stacked={true}
+                />
+                <div class="pop-acts">
+                  <button type="button" class="btn btn-sm" onclick={() => app.openSettings('models')}>
+                    Manage Keys…
+                  </button>
+                  <button type="submit" class="btn btn-sm btn-primary" disabled={switchingModel}>
+                    {switchingModel ? 'Applying…' : 'Apply'}
+                  </button>
+                </div>
+              </form>
+            {/if}
+          </div>
         {/if}
       </div>
 
-      <nav class="tb-nav">
-        <button class="btn btn-sm" class:btn-primary={app.activeView === 'chat'} onclick={() => (app.activeView = 'chat')}>
-          Chat
-          {#if app.pendingApprovals.length > 0}
-            <span class="pill pill-warn num">{app.pendingApprovals.length} Approval</span>
-          {/if}
-        </button>
-        <button class="btn btn-sm" class:btn-primary={app.activeView === 'setup'} onclick={() => (app.activeView = 'setup')}>
-          Setup
-        </button>
-        <button class="btn btn-sm" class:btn-primary={app.activeView === 'customize'} onclick={() => (app.activeView = 'customize')}>
-          Customize
-        </button>
-        <button class="btn btn-sm" class:btn-primary={app.activeView === 'settings'} onclick={() => (app.activeView = 'settings')}>
-          Settings
-        </button>
-      </nav>
-
       <div class="tb-right">
-        <button
-          class="btn btn-sm num"
-          class:btn-danger={app.pendingApprovals.length > 0}
-          onclick={() => app.openApprovalHub('all')}
-          title="Open Pending Approvals & Crew Control Hub (Ctrl+Shift+A)"
-        >
-          <span>{app.pendingApprovals.length > 0 ? `⏸ ${app.pendingApprovals.length} Approvals` : 'Approvals'}</span>
-        </button>
+        {#if app.pendingApprovals.length > 0}
+          <button
+            type="button"
+            class="btn btn-sm btn-warn num"
+            onclick={() => app.openApprovalHub('all')}
+            title="Review pending approvals (Ctrl+Shift+A)"
+          >
+            <Icon name="shield" size={14} />
+            <span>{app.pendingApprovals.length} Pending</span>
+          </button>
+        {/if}
+
+        <div class="pop-anchor">
+          <button
+            type="button"
+            class="btn btn-sm num"
+            onclick={() => {
+              app.modelPopoverOpen = false;
+              app.usagePopoverOpen = !app.usagePopoverOpen;
+            }}
+            title="Context pressure & prompt cache hit ratio"
+          >
+            <span class:warn-pct={pressurePct >= 72}>{pressurePct}% ctx</span>
+            <span class="dot-sep">·</span>
+            <span class="cache-pct">{cachePct}% hit</span>
+          </button>
+
+          {#if app.usagePopoverOpen}
+            <div class="popover popover-wide card">
+              <div class="pop-head">
+                <strong>Context &amp; Cache Telemetry</strong>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-ghost"
+                  onclick={() => (app.usagePopoverOpen = false)}
+                  aria-label="Close usage panel"
+                >
+                  <Icon name="close" size={14} />
+                </button>
+              </div>
+              <div class="pop-usage-body pane-scroll">
+                <UsageTab />
+              </div>
+            </div>
+          {/if}
+        </div>
 
         <button
-          class="btn btn-sm num"
+          type="button"
+          class="btn btn-sm"
           onclick={() => {
-            app.activeView = 'chat';
-            app.drawerOpen = true;
-            app.workbenchTab = 'usage';
+            app.closePopovers();
+            app.commandPaletteOpen = true;
           }}
-          title="Context Pressure & Prompt Cache Hit"
+          title="Command Palette (Ctrl+K)"
         >
-          <span class:warn-pct={pressurePct >= 72}>{pressurePct}% ctx</span>
-          <span>•</span>
-          <span class="cache-pct">{cachePct}% hit</span>
+          <Icon name="search" size={14} />
+          <span class="kbd">Ctrl+K</span>
         </button>
 
-        <button class="btn btn-sm" onclick={() => app.toggleTheme()} title="Toggle Catppuccin Mocha / Latte">
-          {app.theme === 'mocha' ? '☀ Latte' : '☾ Mocha'}
+        <button
+          type="button"
+          class="btn btn-sm"
+          class:btn-primary={app.activeView === 'chat' && app.drawerOpen}
+          onclick={() => {
+            if (app.activeView !== 'chat') {
+              app.activeView = 'chat';
+              app.drawerOpen = true;
+            } else {
+              app.drawerOpen = !app.drawerOpen;
+            }
+          }}
+          title="Toggle Workspace Panel (Ctrl+B)"
+        >
+          <Icon name="file" size={14} />
+          <span>{app.activeView === 'chat' && app.drawerOpen ? 'Hide Panel' : 'Workspace'}</span>
         </button>
 
-        <button class="btn btn-sm" onclick={() => (app.commandPaletteOpen = true)}>
-          Palette <span class="kbd">Ctrl+K</span>
+        <button
+          type="button"
+          class="btn btn-sm btn-icon"
+          onclick={() => app.toggleTheme()}
+          aria-label={app.theme === 'mocha' ? 'Switch to Light theme' : 'Switch to Dark theme'}
+          title={app.theme === 'mocha' ? 'Switch to Light theme' : 'Switch to Dark theme'}
+        >
+          <Icon name={app.theme === 'mocha' ? 'sun' : 'moon'} size={15} />
+        </button>
+
+        <button
+          type="button"
+          class="btn btn-sm"
+          class:btn-primary={app.activeView === 'settings'}
+          onclick={() => {
+            app.closePopovers();
+            app.activeView = app.activeView === 'settings' ? 'chat' : 'settings';
+          }}
+          title="Settings, AI Keys, MCP & System"
+        >
+          <Icon name="settings" size={14} />
+          <span>Settings</span>
         </button>
 
         <span
           class="sse-dot"
           class:online={app.sseConnected}
-          title={app.sseConnected ? 'SSE live connected' : 'SSE reconnecting…'}
+          title={app.sseConnected ? 'Live connection active' : 'Reconnecting…'}
         ></span>
       </div>
     </header>
 
     <main class="main-area">
-      {#if app.activeView === 'chat'}
-        <ChatWorkspace />
-      {:else if app.activeView === 'setup'}
-        <SetupView />
-      {:else if app.activeView === 'customize'}
-        <CustomizeView />
+      {#if app.activeView === 'settings'}
+        {#await import('./views/SettingsView.svelte')}
+          <div class="boot"><span>Loading settings…</span></div>
+        {:then { default: SettingsView }}
+          <SettingsView />
+        {/await}
       {:else}
-        <SettingsView />
+        <ChatWorkspace />
       {/if}
     </main>
   </div>
 
-  <ApprovalHubModal />
-  <CommandPalette />
-  <ProjectPicker />
+  {#if app.approvalHubOpen}
+    {#await import('./components/ApprovalHubModal.svelte') then { default: ApprovalHubModal }}
+      <ApprovalHubModal />
+    {/await}
+  {/if}
+
+  {#if app.commandPaletteOpen}
+    {#await import('./components/CommandPalette.svelte') then { default: CommandPalette }}
+      <CommandPalette />
+    {/await}
+  {/if}
+
+  {#if app.projectPickerOpen}
+    {#await import('./components/ProjectPicker.svelte') then { default: ProjectPicker }}
+      <ProjectPicker />
+    {/await}
+  {/if}
 
   {#if app.toast}
-    <div class="toast card" class:err={app.toast.kind === 'error'} class:warn={app.toast.kind === 'warn'} class:ok={app.toast.kind === 'success'}>
+    <div
+      class="toast card"
+      class:err={app.toast.kind === 'error'}
+      class:warn={app.toast.kind === 'warn'}
+      class:ok={app.toast.kind === 'success'}
+    >
       {app.toast.text}
     </div>
   {/if}
@@ -229,108 +423,169 @@
     align-items: center;
     justify-content: center;
     gap: 10px;
-    color: var(--subtext);
+    color: var(--text-subtle);
   }
+
   .shell {
     height: 100dvh;
-    width: 100%;
     display: flex;
     flex-direction: column;
     overflow: hidden;
   }
+
   .topbar {
-    min-height: 44px;
-    padding: 4px 12px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-    background: var(--crust);
+    gap: 8px;
+    padding: 5px 12px;
+    min-height: 44px;
+    background: var(--bg-panel);
     border-bottom: 1px solid var(--border-subtle);
+    flex-wrap: wrap;
+    z-index: 30;
   }
+
   .tb-left,
-  .tb-nav,
   .tb-right {
     display: flex;
     align-items: center;
     gap: 6px;
     flex-wrap: wrap;
   }
+
+  .brand-btn {
+    border: none;
+    background: transparent;
+    padding: 2px 4px;
+    min-height: 28px;
+    display: inline-flex;
+    align-items: center;
+  }
+
   .brand {
     font-weight: 800;
-    letter-spacing: 0.04em;
-    color: var(--main);
-    font-size: 13px;
+    letter-spacing: 0.02em;
+    color: var(--accent);
+    font-size: 14px;
   }
-  .ver {
-    color: var(--muted);
-    font-weight: 500;
-    font-size: 11px;
-  }
+
   .ws-btn {
-    padding: 3px 8px;
+    max-width: 220px;
+    overflow: hidden;
   }
+
   .branch {
-    color: var(--crew);
-    font-size: 11.5px;
+    color: var(--text-muted);
+    font-size: 12px;
   }
-  .mode-pill {
-    border-radius: 999px;
-    padding: 2px 8px;
-    font-size: 11px;
-    font-weight: 700;
-    background: rgba(166, 227, 161, 0.14);
-    color: var(--rw);
-    border: 1px solid rgba(166, 227, 161, 0.45);
+
+  .model-btn {
+    max-width: 210px;
   }
-  .mode-pill.plan {
-    background: rgba(249, 226, 175, 0.14);
-    color: var(--plan);
-    border-color: rgba(249, 226, 175, 0.45);
-  }
-  .mode-pill.review {
-    background: rgba(137, 180, 250, 0.14);
-    color: var(--crew);
-    border-color: rgba(137, 180, 250, 0.45);
-  }
-  .model-chip {
-    font-size: 11.5px;
-    color: var(--subtext);
-    max-width: 200px;
+
+  .model-lbl {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .warn-pct { color: var(--danger); font-weight: 700; }
-  .cache-pct { color: var(--rw); font-weight: 600; }
+
+  .warn-pct {
+    color: var(--danger);
+    font-weight: 700;
+  }
+
+  .cache-pct {
+    color: var(--rw);
+    font-weight: 600;
+  }
+
+  .dot-sep {
+    color: var(--text-muted);
+  }
+
   .sse-dot {
     width: 8px;
     height: 8px;
     border-radius: 50%;
     background: var(--danger);
     display: inline-block;
+    flex-shrink: 0;
   }
+
   .sse-dot.online {
     background: var(--rw);
   }
+
+  .pop-anchor {
+    position: relative;
+  }
+
+  .popover {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 80;
+    width: 300px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    border-color: var(--border);
+    box-shadow: var(--shadow);
+  }
+
+  .tb-left .popover {
+    left: 0;
+    right: auto;
+  }
+
+  .popover-wide {
+    width: min(520px, 92vw);
+  }
+
+  .pop-head,
+  .pop-acts {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .pop-usage-body {
+    max-height: 70dvh;
+  }
+
   .main-area {
     flex: 1;
     min-height: 0;
     overflow: hidden;
   }
+
   .toast {
     position: fixed;
-    left: 16px;
-    bottom: 16px;
+    right: 16px;
+    top: 56px;
     z-index: 110;
+    pointer-events: none;
     padding: 8px 14px;
     border-color: var(--border);
     box-shadow: var(--shadow);
     font-size: 12.5px;
     max-width: min(440px, calc(100vw - 32px));
   }
-  .toast.ok { border-color: var(--rw); color: var(--rw); }
-  .toast.warn { border-color: var(--guarded); color: var(--guarded); }
-  .toast.err { border-color: var(--danger); color: var(--danger); }
+
+  .toast.ok {
+    border-color: var(--rw);
+    color: var(--rw);
+  }
+
+  .toast.warn {
+    border-color: var(--guarded);
+    color: var(--guarded);
+  }
+
+  .toast.err {
+    border-color: var(--danger);
+    color: var(--danger);
+  }
 </style>

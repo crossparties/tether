@@ -1,5 +1,6 @@
 export type ThemeMode = 'mocha' | 'latte';
-export type AppView = 'chat' | 'setup' | 'customize' | 'settings';
+export type AppView = 'chat' | 'settings';
+export type SettingsTab = 'general' | 'models' | 'mcp' | 'skills' | 'safety' | 'doctor';
 export type WorkbenchTab =
   | 'files'
   | 'diffs'
@@ -8,7 +9,6 @@ export type WorkbenchTab =
   | 'terminal'
   | 'usage'
   | 'preview';
-export type CustomizeTab = 'mcp' | 'skills' | 'memory';
 export type AccessMode = 'rw' | 'guarded' | 'ro' | 'ignored';
 export type GovernanceMode = 'code' | 'plan' | 'review';
 

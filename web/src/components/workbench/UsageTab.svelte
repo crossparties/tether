@@ -1,5 +1,6 @@
 <script lang="ts">
   import { app } from '../../lib/store.svelte';
+  import EmptyState from '../ui/EmptyState.svelte';
 
   let compacting = $state(false);
 
@@ -24,7 +25,7 @@
     <div class="meter-head">
       <div>
         <span class="pill pill-main">Main Context Pressure</span>
-        <div class="muted">Per-turn tokens vs {ctxWin.toLocaleString()} window (72% triggers EpisodicCondenser)</div>
+        <div class="muted">Per-turn tokens vs {ctxWin.toLocaleString()} window (72% triggers automatic context compaction)</div>
       </div>
       <div class="meter-right">
         <span class="num big">{pressurePct}%</span>
@@ -51,8 +52,8 @@
   <div class="card meter-card">
     <div class="meter-head">
       <div>
-        <span class="pill pill-rw">Cumulative KV-Cache Hit</span>
-        <div class="muted">Prefix cache hits vs cold prompt miss tokens</div>
+        <span class="pill pill-rw">Cumulative Prompt Cache Hit</span>
+        <div class="muted">Reused prompt prefix tokens vs newly processed tokens</div>
       </div>
       <span class="num big green">{cachePct}%</span>
     </div>
@@ -74,7 +75,7 @@
       </div>
     </div>
     {#if app.waterfall.length === 0}
-      <div class="empty-state">Send a turn to visualize per-call KV-cache prefix vs miss tokens.</div>
+      <EmptyState message="Send a turn to visualize cached vs fresh prompt tokens." />
     {:else}
       <div class="wf-list">
         {#each app.waterfall as s (s.calls)}
@@ -95,17 +96,17 @@
 
   <div class="card">
     <div class="sec-title">
-      <span>Usage Breakdown by <code>usage_id</code></span>
+      <span>Usage Breakdown by Agent &amp; Context</span>
       <button class="btn btn-sm" onclick={() => app.refreshTokens()}>Refresh</button>
     </div>
     {#if entries.length === 0}
-      <div class="empty-state">No token usage recorded yet.</div>
+      <EmptyState message="No token usage recorded yet." />
     {:else}
       <div class="tbl-wrap">
         <table class="utbl">
           <thead>
             <tr>
-              <th>usage_id</th>
+              <th>Context</th>
               <th class="num">Calls</th>
               <th class="num">Prompt</th>
               <th class="num">Cached</th>

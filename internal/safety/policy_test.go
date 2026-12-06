@@ -371,3 +371,63 @@ func TestIsRoutineWorkspaceEditRiskyWriteGates(t *testing.T) {
 		t.Errorf("expected clean code file src/secrets.ts not to false-positive on Gate 3, got ok=%v reason=%q", ok, reason)
 	}
 }
+
+func TestIsDestructiveCommand(t *testing.T) {
+	destructive := []string{
+		"rm -rf pkg",
+		"rm a.txt",
+		"rmdir empty",
+		"unlink foo",
+		"shred secret.bin",
+		"truncate -s 0 data.log",
+		"sh -c 'rm -rf build/'",
+		"bash -c \"git reset --hard\"",
+		"find . -name '*.tmp' -delete",
+		"find . -name '*.log' -exec rm -f {} +",
+		"ls | xargs rm -f",
+		"sudo rm -f a.txt",
+		"env FOO=1 rm a.txt",
+		"git reset --hard",
+		"git reset --hard HEAD~1",
+		"git -C sub checkout -- .",
+		"git checkout .",
+		"git checkout -- main.go",
+		"git switch --discard-changes main",
+		"git restore main.go",
+		"git restore --worktree main.go",
+		"git clean -fd",
+		"git stash drop",
+		"git stash clear",
+		"git branch -D old-branch",
+		"git push --force origin main",
+		"git push --force-with-lease",
+		"rm -f $(cat targets.txt)",
+	}
+	for _, cmd := range destructive {
+		if bad, _ := IsDestructiveCommand(cmd); !bad {
+			t.Errorf("IsDestructiveCommand(%q) = false, want true", cmd)
+		}
+	}
+
+	safe := []string{
+		"ls -la",
+		"go test ./...",
+		"git status",
+		"git diff --stat",
+		"git checkout main",
+		"git checkout -b feat/new-branch",
+		"git switch feat/new-branch",
+		"git restore --staged main.go",
+		"git clean -nd",
+		"git clean --dry-run",
+		"git branch -d merged",
+		"git push origin main",
+		"find . -name '*.go'",
+		"echo rm -rf",
+	}
+	for _, cmd := range safe {
+		if bad, reason := IsDestructiveCommand(cmd); bad {
+			t.Errorf("IsDestructiveCommand(%q) = true (%s), want false", cmd, reason)
+		}
+	}
+}

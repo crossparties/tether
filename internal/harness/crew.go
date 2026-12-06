@@ -419,9 +419,10 @@ func (r *Runner) CloseCrew(crewID, summary string) error {
 		return fmt.Errorf("crew_id required")
 	}
 
-	r.mu.RLock()
+	r.mu.Lock()
 	h := r.crews[crewID]
-	r.mu.RUnlock()
+	delete(r.crews, crewID)
+	r.mu.Unlock()
 
 	if h != nil {
 		h.mu.Lock()
@@ -458,9 +459,10 @@ func (r *Runner) AbortCrew(crewID, reason string) error {
 		reason = "aborted by user"
 	}
 
-	r.mu.RLock()
+	r.mu.Lock()
 	h := r.crews[crewID]
-	r.mu.RUnlock()
+	delete(r.crews, crewID)
+	r.mu.Unlock()
 	if h != nil {
 		return r.abortCrew(h, reason)
 	}
@@ -551,6 +553,9 @@ func (r *Runner) abortCrew(h *crewHandle, reason string) error {
 	if cancel != nil {
 		cancel()
 	}
+	r.mu.Lock()
+	delete(r.crews, h.id)
+	r.mu.Unlock()
 	var closeErr error
 	if r.engine != nil {
 		_ = r.engine.Mount().ReleaseLeaseLock(h.id)

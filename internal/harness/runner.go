@@ -231,6 +231,9 @@ type Runner struct {
 	lastBtwQuestion string
 	lastBtwAnswer   string
 
+	// turnMu serializes runWithOptions so a forced abort timeout cannot overlap two turns.
+	turnMu sync.Mutex
+
 	// DeepSeek Context Caching & TTFT metrics from the latest API call
 	lastTTFT            time.Duration
 	lastCacheHitTokens  int
@@ -561,7 +564,7 @@ func (r *Runner) LoadThread(threadID string) error {
 	r.SetThreadID(threadID)
 	head, _ := r.ensureFrozenHead()
 
-	// Find the latest condensation event so we load the condensed summary + subsequent events.
+	// Find the latest condensation checkpoint so we load the condensed history + subsequent events.
 	startIdx := 0
 	for i := len(events) - 1; i >= 0; i-- {
 		if events[i].Role == "condensation" {
@@ -573,10 +576,24 @@ func (r *Runner) LoadThread(threadID string) error {
 	restored := []chatMessage{{Role: "system", Content: head}}
 	for _, ev := range events[startIdx:] {
 		if ev.Role == "condensation" {
-			var p struct {
-				Summary string `json:"summary"`
+			var p condensationCheckpointPayload
+			if json.Unmarshal([]byte(ev.PayloadJSON), &p) != nil {
+				continue
 			}
-			if json.Unmarshal([]byte(ev.PayloadJSON), &p) == nil && p.Summary != "" {
+			// Preferred path: the checkpoint carries the exact post-condensation history,
+			// so the restored context matches what the model actually saw. The checkpoint
+			// already embeds the frozen head as messages[0]; re-adding it would duplicate
+			// the Tier 0-3 system prompt.
+			if len(p.Messages) > 0 {
+				msgs := p.Messages
+				if msgs[0].Role == "system" {
+					msgs = msgs[1:]
+				}
+				restored = append(restored, msgs...)
+				continue
+			}
+			// Legacy checkpoints (pre-v6) only stored the summary text.
+			if p.Summary != "" {
 				restored = append(restored, chatMessage{
 					Role:    "user",
 					Content: "[Episodic Condensation Summary]\n" + p.Summary,
@@ -598,6 +615,48 @@ func (r *Runner) LoadThread(threadID string) error {
 		r.mu.Unlock()
 	}
 	return nil
+}
+
+// HasHistory reports whether the runner currently holds in-memory conversation messages.
+func (r *Runner) HasHistory() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.history) > 0
+}
+
+// HasConfiguredAPIKey reports whether the runner has a usable API key (from config,
+// env vars, or flags) or uses local Ollama.
+func (r *Runner) HasConfiguredAPIKey() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if strings.EqualFold(strings.TrimSpace(r.cfg.Provider), "ollama") {
+		return true
+	}
+	return strings.TrimSpace(r.cfg.APIKey) != ""
+}
+
+// commitPartialTurnHistory persists any completed steps when a turn exits early due to
+// API error or cancellation, closing any dangling assistant tool_calls so both r.history
+// and SQLite stay balanced and crash-safe.
+func (r *Runner) commitPartialTurnHistory(messages []chatMessage, usageID string) {
+	if len(messages) == 0 {
+		return
+	}
+	last := messages[len(messages)-1]
+	if last.Role == "assistant" && len(last.ToolCalls) > 0 {
+		for _, tc := range last.ToolCalls {
+			toolMsg := chatMessage{
+				Role:       "tool",
+				ToolCallID: tc.ID,
+				Content:    "[interrupted: turn aborted before tool completed]",
+			}
+			messages = append(messages, toolMsg)
+			r.persistMessageEvent("tool", usageID, toolMsg)
+		}
+	}
+	r.mu.Lock()
+	r.history = append([]chatMessage(nil), messages...)
+	r.mu.Unlock()
 }
 
 func (r *Runner) persistMessageEvent(role, usageID string, msg chatMessage) {
@@ -849,6 +908,9 @@ func (r *Runner) Run(ctx context.Context, prompt string) (string, error) {
 }
 
 func (r *Runner) runWithOptions(ctx context.Context, prompt string, out io.Writer, onDelta func(kind, text string)) (string, error) {
+	r.turnMu.Lock()
+	defer r.turnMu.Unlock()
+
 	if err := r.ensureActiveKey(ctx); err != nil {
 		return "", err
 	}
@@ -895,7 +957,7 @@ func (r *Runner) runWithOptions(ctx context.Context, prompt string, out io.Write
 	}
 
 	if should, _ := r.ShouldCondense(messages); should {
-		if condensed, res, cerr := r.condenseMessages(ctx, messages, false); cerr == nil && res.Condensed {
+		if condensed, res, cerr := r.condenseMessagesWithOptions(ctx, messages, false, true); cerr == nil && res.Condensed {
 			messages = condensed
 			r.mu.Lock()
 			if len(messages) > 1 {
@@ -926,6 +988,9 @@ func (r *Runner) runWithOptions(ctx context.Context, prompt string, out io.Write
 
 		msg, finishReason, err := r.callAPIWithFailoverUsageID(ctx, usageID, messages, apiTools, effectiveOut, onDelta)
 		if err != nil {
+			if step0Committed {
+				r.commitPartialTurnHistory(messages, usageID)
+			}
 			return "", err
 		}
 		if !step0Committed {
@@ -948,6 +1013,9 @@ func (r *Runner) runWithOptions(ctx context.Context, prompt string, out io.Write
 				})
 				nextMsg, nextFinish, cerr := r.callAPIWithFailoverUsageID(ctx, usageID, contMsgs, apiTools, effectiveOut, onDelta)
 				if cerr != nil {
+					if step0Committed {
+						r.commitPartialTurnHistory(messages, usageID)
+					}
 					return "", cerr
 				}
 				if nextMsg.ReasoningContent != "" {
@@ -1012,10 +1080,12 @@ func (r *Runner) runWithOptions(ctx context.Context, prompt string, out io.Write
 		}
 
 		if ctx.Err() != nil {
+			r.commitPartialTurnHistory(messages, usageID)
 			return "", ctx.Err()
 		}
 		outcomes := r.executeToolCallsStatusWithCtx(ctx, msg.ToolCalls, effectiveOut)
 		if ctx.Err() != nil {
+			r.commitPartialTurnHistory(messages, usageID)
 			return "", ctx.Err()
 		}
 		stepSigs := make([]string, len(msg.ToolCalls))
@@ -1343,6 +1413,10 @@ func (r *Runner) executeGuardedToolStatusWithCtx(ctx context.Context, tc toolCal
 		return res, isErr
 	}
 
+	if !isAllowedCoreRunnerTool(tc.Function.Name) {
+		return fmt.Sprintf("DENIED BY TETHER GUARD: tool %q is not exposed to the agent", tc.Function.Name), true
+	}
+
 	r.printToolAction(out, tc.Function.Name, argMap)
 	res, isErr := r.mcp.CallTool(tc.Function.Name, json.RawMessage(tc.Function.Arguments))
 	if tc.Function.Name == "edit_file" || tc.Function.Name == "write_file" {
@@ -1356,6 +1430,16 @@ func (r *Runner) executeGuardedToolStatusWithCtx(ctx context.Context, tc toolCal
 	// PostToolUse Auditor
 	_, _ = r.hooks.Handle("PostToolUse", mustJSONReader(hookIn))
 	return res, isErr
+}
+
+func isAllowedCoreRunnerTool(name string) bool {
+	switch name {
+	case "read_file", "write_file", "edit_file", "glob", "grep", "run_command",
+		"kb_search", "todo_manage", "mode_set", "decision_add":
+		return true
+	default:
+		return false
+	}
 }
 
 func (r *Runner) resolveFrozenExternalTool(name string) (mcp.ExternalTool, *mcp.ClientManager, bool) {

@@ -666,8 +666,12 @@ func (s *Server) startChatTurn(prompt, threadID string) (string, error) {
 		s.turnMu.Unlock()
 		return "", fmt.Errorf("workspace runner unavailable")
 	}
-	if strings.TrimSpace(threadID) != "" && strings.TrimSpace(threadID) != run.ThreadID() {
-		if err := run.LoadThread(threadID); err != nil {
+	targetThread := strings.TrimSpace(threadID)
+	if targetThread == "" {
+		targetThread = run.ThreadID()
+	}
+	if targetThread != "" && (targetThread != run.ThreadID() || !run.HasHistory()) {
+		if err := run.LoadThread(targetThread); err != nil {
 			s.turnMu.Unlock()
 			return "", err
 		}

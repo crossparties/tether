@@ -183,3 +183,38 @@ func TestSanitizeKeepsNamesFlat(t *testing.T) {
 		}
 	}
 }
+
+func TestCaptureDistinctBackupsForCollidingSanitizedPaths(t *testing.T) {
+	ws, store := setupWorkspace(t)
+	if err := os.MkdirAll(filepath.Join(ws, "a"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	p1 := filepath.Join(ws, "a", "b.go")
+	p2 := filepath.Join(ws, "a_b.go")
+	if err := os.WriteFile(p1, []byte("nested-original"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p2, []byte("flat-original"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Capture("turn-col", p1); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Capture("turn-col", p2); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p1, []byte("nested-edited"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p2, []byte("flat-edited"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Restore("turn-col", ws); err != nil {
+		t.Fatal(err)
+	}
+	got1, _ := os.ReadFile(p1)
+	got2, _ := os.ReadFile(p2)
+	if string(got1) != "nested-original" || string(got2) != "flat-original" {
+		t.Fatalf("backup collision corrupted restore: a/b.go=%q a_b.go=%q", string(got1), string(got2))
+	}
+}

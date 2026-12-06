@@ -31,7 +31,7 @@
     }));
   }
 
-  async function saveToPlan() {
+  async function saveToPlan(): Promise<boolean> {
     busy = true;
     try {
       await apiFetch('/api/v1/plan', {
@@ -41,21 +41,30 @@
       saved = true;
       await app.refreshPlan();
       app.notify('Appended clarification decisions to .tether/PLAN.md', 'success');
+      return true;
     } catch (ex) {
       app.notify(ex instanceof Error ? ex.message : 'Failed to save clarification decisions', 'error');
+      return false;
     } finally {
       busy = false;
     }
   }
 
   async function sendToChat() {
+    if (busy) return;
     const lines = payloadQuestions().map((q) => {
       const picked = q.options.find((o) => o.id === q.selected_id);
       const ans = q.freeform_answer?.trim() || (picked ? `${picked.label}${picked.description ? ` — ${picked.description}` : ''}` : q.selected_id);
       return `- **${q.question}**: ${ans}`;
     });
-    await saveToPlan();
-    await app.sendChat(`Plan clarifications selected:\n${lines.join('\n')}`);
+    const ok = await saveToPlan();
+    if (!ok) return;
+    busy = true;
+    try {
+      await app.sendChat(`Plan clarifications selected:\n${lines.join('\n')}`);
+    } finally {
+      busy = false;
+    }
   }
 </script>
 

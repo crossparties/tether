@@ -33,7 +33,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-VERSION=$(sed -n 's/^const version = "\(.*\)"/\1/p' cmd/tether/main.go)
+VERSION=$(sed -n 's/^const version = "\(.*\)"/\1/p' internal/cli/main.go)
 COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 DIRTY=""
 if [ -n "$(git status --porcelain 2>/dev/null)" ]; then

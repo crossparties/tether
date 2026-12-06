@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"bytes"
@@ -128,7 +128,7 @@ func TestCLIInitAndHookExitCode2EndToEnd(t *testing.T) {
 	}
 
 	bin := filepath.Join(t.TempDir(), "tether-cli")
-	build := exec.Command("go", "build", "-o", bin, ".")
+	build := exec.Command("go", "build", "-o", bin, "github.com/crossparties/tether")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build tether: %v\n%s", err, out)
 	}

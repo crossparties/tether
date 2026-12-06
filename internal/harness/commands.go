@@ -78,33 +78,42 @@ func init() {
 			Args: "[name]",
 			Help: "pick or set the active model",
 			Handler: func(r *Runner, args []string) bool {
-				choices := modelsFor(r.cfg.Provider)
+				r.mu.RLock()
+				prov := r.cfg.Provider
+				curModel := r.cfg.Model
+				out := r.cfg.Out
+				r.mu.RUnlock()
+				choices := modelsFor(prov)
 				if len(args) == 0 || args[0] == "" {
-					if len(choices) > 0 && ui.IsTerminal(os.Stdin) && ui.IsTerminalFile(r.cfg.Out) {
-						start := currentChoiceIndex(choices, r.cfg.Model)
-						if idx, ok := ui.Pick(os.Stdin, r.cfg.Out, choices, start); ok {
+					if len(choices) > 0 && ui.IsTerminal(os.Stdin) && ui.IsTerminalFile(out) {
+						start := currentChoiceIndex(choices, curModel)
+						if idx, ok := ui.Pick(os.Stdin, out, choices, start); ok {
+							r.mu.Lock()
 							r.cfg.Model = choices[idx].Label
-							_ = r.engine.SetProjectSetting("model", r.cfg.Model)
-							fmt.Fprintf(r.cfg.Out, "✓ Model set to %s\n", r.cfg.Model)
+							r.mu.Unlock()
+							_ = r.engine.SetProjectSetting("model", choices[idx].Label)
+							fmt.Fprintf(out, "✓ Model set to %s\n", choices[idx].Label)
 							return false
 						}
 					}
 					if len(choices) > 0 {
-						fmt.Fprintf(r.cfg.Out, "Current model: %s. Options: %s\n", r.cfg.Model, choiceLabels(choices))
+						fmt.Fprintf(out, "Current model: %s. Options: %s\n", curModel, choiceLabels(choices))
 					} else {
-						fmt.Fprintf(r.cfg.Out, "Current model: %s (e.g. /model deepseek-reasoner or /model deepseek-chat)\n", r.cfg.Model)
+						fmt.Fprintf(out, "Current model: %s (e.g. /model deepseek-reasoner or /model deepseek-chat)\n", curModel)
 					}
 					return false
 				}
-				canonical, valid := validateModel(r.cfg.Provider, args[0])
+				canonical, valid := validateModel(prov, args[0])
 				if !valid {
-					fmt.Fprintf(r.cfg.Out, "✖ unknown model %q for %s. Options: %s\n",
-						args[0], r.cfg.Provider, choiceLabels(choices))
+					fmt.Fprintf(out, "✖ unknown model %q for %s. Options: %s\n",
+						args[0], prov, choiceLabels(choices))
 					return false
 				}
+				r.mu.Lock()
 				r.cfg.Model = canonical
-				_ = r.engine.SetProjectSetting("model", r.cfg.Model)
-				fmt.Fprintf(r.cfg.Out, "✓ Model set to %s\n", r.cfg.Model)
+				r.mu.Unlock()
+				_ = r.engine.SetProjectSetting("model", canonical)
+				fmt.Fprintf(out, "✓ Model set to %s\n", canonical)
 				return false
 			},
 		},

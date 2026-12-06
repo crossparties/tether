@@ -1,0 +1,19 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "skipLibCheck": true,
+    "outDir": ".test-cache",
+    "rootDir": "."
+  },
+  "include": [
+    "src/lib/types.ts",
+    "src/lib/safety.ts",
+    "src/lib/markdown.ts",
+    "src/lib/autocomplete.ts",
+    "src/lib/timeline.ts",
+    "tests/**/*.ts"
+  ]
+}

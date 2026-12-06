@@ -147,7 +147,7 @@ func (r *Runner) CondenseHistory(ctx context.Context, force bool) (CondenseResul
 	copy(snapshot, r.history)
 	r.mu.RUnlock()
 
-	condensed, res, err := r.condenseMessages(ctx, snapshot, force)
+	condensed, res, err := r.condenseMessagesWithOptions(ctx, snapshot, force, false)
 	if err != nil || !res.Condensed {
 		return res, err
 	}
@@ -160,6 +160,10 @@ func (r *Runner) CondenseHistory(ctx context.Context, force bool) (CondenseResul
 }
 
 func (r *Runner) condenseMessages(ctx context.Context, messages []chatMessage, force bool) ([]chatMessage, CondenseResult, error) {
+	return r.condenseMessagesWithOptions(ctx, messages, force, false)
+}
+
+func (r *Runner) condenseMessagesWithOptions(ctx context.Context, messages []chatMessage, force bool, excludeTrailingFromCheckpoint bool) ([]chatMessage, CondenseResult, error) {
 	if len(messages) <= 2 {
 		return messages, CondenseResult{}, nil
 	}
@@ -170,9 +174,9 @@ func (r *Runner) condenseMessages(ctx context.Context, messages []chatMessage, f
 			return messages, CondenseResult{}, nil
 		}
 		reason = why
-	} else if ok, why := r.ShouldCondense(messages); ok {
-		reason = why
 	} else if ok, why := r.ShouldCondenseMidTurn(messages); ok {
+		reason = why
+	} else if ok, why := r.ShouldCondense(messages); ok {
 		reason = why
 	}
 
@@ -212,31 +216,6 @@ func (r *Runner) condenseMessages(ctx context.Context, messages []chatMessage, f
 		}
 	}
 
-	// Persist condensation event to session.db BEFORE atomically replacing active span.
-	r.mu.RLock()
-	eng := r.engine
-	threadID := r.effectiveThreadIDLocked()
-	crewID := r.crewID
-	r.mu.RUnlock()
-
-	if eng != nil && threadID != "" {
-		payloadBytes, _ := json.Marshal(map[string]any{
-			"reason":          reason,
-			"condensed_count": len(oldSpan),
-			"summary":         summary,
-		})
-		if _, err := eng.AppendThreadEvent(core.ConversationEvent{
-			ThreadID:    threadID,
-			CrewID:      crewID,
-			Role:        "condensation",
-			UsageID:     "condenser",
-			PayloadJSON: string(payloadBytes),
-			TokenEst:    (len(summary) + 3) / 4,
-		}); err != nil {
-			return messages, CondenseResult{}, fmt.Errorf("persist condensation event: %w", err)
-		}
-	}
-
 	summaryMsg := chatMessage{
 		Role:    "user",
 		Content: "[Episodic Condensation Summary]\n" + activeGoalHeader + summary,
@@ -244,6 +223,17 @@ func (r *Runner) condenseMessages(ctx context.Context, messages []chatMessage, f
 	out := make([]chatMessage, 0, 2+len(tailSpan))
 	out = append(out, head, summaryMsg)
 	out = append(out, tailSpan...)
+
+	// Persist exactly one authoritative condensation checkpoint BEFORE returning.
+	// On pre-turn condensation (before userMsg is persisted), exclude the trailing
+	// unpersisted userMsg so LoadThread replays it from its subsequent event without duplication.
+	checkpointHistory := out
+	if excludeTrailingFromCheckpoint && len(out) > 2 {
+		checkpointHistory = out[:len(out)-1]
+	}
+	if err := r.persistCondensationCheckpoint(checkpointHistory, summary, reason, len(oldSpan)); err != nil {
+		return messages, CondenseResult{}, fmt.Errorf("persist condensation event: %w", err)
+	}
 
 	res := CondenseResult{
 		Condensed:      true,
@@ -260,6 +250,48 @@ func (r *Runner) condenseMessages(ctx context.Context, messages []chatMessage, f
 
 func isEpisodicSummaryMsg(m chatMessage) bool {
 	return m.Role == "user" && strings.HasPrefix(m.Content, "[Episodic Condensation Summary]")
+}
+
+// condensationCheckpointPayload is the JSON body of a role="condensation" event.
+// Summary/Reason/CondensedCount are the human-facing fields consumed by the UI;
+// Messages is the authoritative post-condensation history used by LoadThread.
+type condensationCheckpointPayload struct {
+	Reason         string        `json:"reason"`
+	CondensedCount int           `json:"condensed_count"`
+	Summary        string        `json:"summary"`
+	Messages       []chatMessage `json:"messages,omitempty"`
+}
+
+// persistCondensationCheckpoint stores the post-condensation history as a single
+// condensation event. The payload is written verbatim (no middle-truncation) so the
+// restored context is byte-identical to what the model saw after condensing.
+func (r *Runner) persistCondensationCheckpoint(history []chatMessage, summary, reason string, condensedCount int) error {
+	r.mu.RLock()
+	eng := r.engine
+	threadID := r.effectiveThreadIDLocked()
+	crewID := r.crewID
+	r.mu.RUnlock()
+	if eng == nil || threadID == "" {
+		return nil
+	}
+	payload, err := json.Marshal(condensationCheckpointPayload{
+		Reason:         reason,
+		CondensedCount: condensedCount,
+		Summary:        summary,
+		Messages:       history,
+	})
+	if err != nil {
+		return err
+	}
+	_, err = eng.AppendThreadEvent(core.ConversationEvent{
+		ThreadID:    threadID,
+		CrewID:      crewID,
+		Role:        "condensation",
+		UsageID:     "condenser",
+		PayloadJSON: string(payload),
+		TokenEst:    EstimateMessagesTokens(history),
+	})
+	return err
 }
 
 // findSafeCondenseSplit chooses an index >= 2 in messages so messages[1:splitIdx]
@@ -293,8 +325,11 @@ func findSafeCondenseSplit(messages []chatMessage, keepTail int) int {
 		target = lastGroupStart
 	}
 
-	// Prefer starting tail on a user message boundary at or before target.
-	for i := target; i >= minSplit; i-- {
+	// Prefer starting tail on a nearby user message boundary without walking all the way
+	// back to the start of a long tool loop (which would condense only a few messages and
+	// trigger an immediate second condensation on the next step).
+	userSearchFloor := max(minSplit, target-keepTail)
+	for i := target; i >= userSearchFloor; i-- {
 		if messages[i].Role == "user" {
 			return i
 		}

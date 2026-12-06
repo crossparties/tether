@@ -133,6 +133,16 @@ func (e *Engine) deleteGrant(scope, kind string) {
 // once" really means once. A prefix grant matches a leading token run and
 // survives until it expires, which is what "stop asking about go test" needs.
 func (e *Engine) HasCommandGrant(cmd string) (bool, error) {
+	return e.hasCommandGrant(cmd, true)
+}
+
+// HasCommandGrantPeek checks whether a live exact or prefix command grant covers cmd
+// without consuming a one-shot exact grant (used by batch preflight checks).
+func (e *Engine) HasCommandGrantPeek(cmd string) (bool, error) {
+	return e.hasCommandGrant(cmd, false)
+}
+
+func (e *Engine) hasCommandGrant(cmd string, consume bool) (bool, error) {
 	e.expireApprovalGrants()
 
 	want := strings.TrimSpace(cmd)
@@ -177,7 +187,9 @@ func (e *Engine) HasCommandGrant(cmd string) (bool, error) {
 	rows.Close()
 
 	if exactHit {
-		e.deleteGrant(want, GrantKindCommand)
+		if consume {
+			e.deleteGrant(want, GrantKindCommand)
+		}
 		return true, nil
 	}
 	if prefixHit {
@@ -186,18 +198,91 @@ func (e *Engine) HasCommandGrant(cmd string) (bool, error) {
 	return false, nil
 }
 
-// commandHasPrefix reports whether cmd starts with prefix as a whole token run.
-// It refuses bare substring matches so a prefix grant for "git" cannot authorize
-// "github-transfer" and, more importantly, "go test" cannot authorize "go testall".
+// HasExactCommandGrant reports whether a live exact-command grant allows running
+// cmd. Prefix grants are intentionally ignored so destructive commands cannot
+// piggyback on standing prefix approvals.
+func (e *Engine) HasExactCommandGrant(cmd string, consume bool) (bool, error) {
+	e.expireApprovalGrants()
+
+	want := strings.TrimSpace(cmd)
+	if want == "" {
+		return false, nil
+	}
+	var count int
+	err := e.readDB.QueryRow(`
+		SELECT COUNT(*) FROM approval_grants
+		WHERE session_id = ?
+		  AND kind = ?
+		  AND path_scope = ?
+		  AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)
+	`, e.SessionID, GrantKindCommand, want).Scan(&count)
+	if err != nil {
+		return false, err
+	}
+	if count == 0 {
+		return false, nil
+	}
+	if consume {
+		e.deleteGrant(want, GrantKindCommand)
+	}
+	return true, nil
+}
+
+// commandHasPrefix reports whether cmd starts with prefix as a whole token run
+// and contains no shell chaining, piping, redirection, or subshell expansion that
+// could piggyback arbitrary commands onto a standing prefix grant.
 func commandHasPrefix(cmd, prefix string) bool {
 	prefix = strings.TrimSpace(prefix)
-	if prefix == "" {
+	if prefix == "" || CommandHasShellComposition(cmd) {
 		return false
 	}
 	if cmd == prefix {
 		return true
 	}
 	return strings.HasPrefix(cmd, prefix+" ")
+}
+
+// CommandHasShellComposition reports whether cmd contains shell chaining, piping,
+// redirection, newline separation, or command substitution that must not match a
+// single-command prefix grant.
+func CommandHasShellComposition(cmd string) bool {
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := 0; i < len(cmd); i++ {
+		c := cmd[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' && !inSingle {
+			escaped = true
+			continue
+		}
+		if c == '\'' && !inDouble {
+			inSingle = !inSingle
+			continue
+		}
+		if c == '"' && !inSingle {
+			inDouble = !inDouble
+			continue
+		}
+		if inSingle {
+			continue
+		}
+		// Inside double quotes, command substitution still executes.
+		if c == '`' || (c == '$' && i+1 < len(cmd) && cmd[i+1] == '(') {
+			return true
+		}
+		if inDouble {
+			continue
+		}
+		switch c {
+		case ';', '|', '&', '\n', '\r', '>', '<':
+			return true
+		}
+	}
+	return false
 }
 
 // ListApprovalGrants returns live grants for the current session, so the CLI can

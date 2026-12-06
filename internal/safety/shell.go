@@ -95,36 +95,58 @@ func checkShellCommandDepth(cmd, absRoot, curDir string, mountEngine *mount.Engi
 			return false, "Tether Guard: dangerous environment assignment or empty command is blocked"
 		}
 
-		bin := filepath.Base(stripped[0].val)
-		args := stripped[1:]
-
-		// Unwrap `env` prefix if present.
-		if bin == "env" {
-			i := 0
-			for i < len(args) {
-				v := args[i].val
-				if eq := strings.IndexByte(v, '='); eq > 0 && isEnvIdentifier(v[:eq]) {
-					if dangerousEnvVars[strings.ToUpper(v[:eq])] {
-						return false, fmt.Sprintf("Tether Guard: dangerous env override %q is blocked", v)
+		// Unwrap wrapper binaries (`env`, `command`, `timeout`, `nice`, `nohup`, `stdbuf`, `sudo`, `time`)
+		// in a loop while preserving `env`'s dangerous-var and -C/--chdir checks.
+		curToks := stripped
+		unwrappedEmpty := false
+		for len(curToks) > 0 {
+			b := filepath.Base(curToks[0].val)
+			if b == "env" {
+				i := 1
+				for i < len(curToks) {
+					v := curToks[i].val
+					if eq := strings.IndexByte(v, '='); eq > 0 && isEnvIdentifier(v[:eq]) {
+						if dangerousEnvVars[strings.ToUpper(v[:eq])] {
+							return false, fmt.Sprintf("Tether Guard: dangerous env override %q is blocked", v)
+						}
+						i++
+						continue
 					}
-					i++
-					continue
+					if v == "-C" || strings.HasPrefix(v, "-C") || v == "--chdir" || strings.HasPrefix(v, "--chdir=") {
+						return false, "Tether Guard: env directory change (-C/--chdir) is blocked"
+					}
+					if strings.HasPrefix(v, "-") {
+						i++
+						continue
+					}
+					break
 				}
-				if v == "-C" || strings.HasPrefix(v, "-C") || v == "--chdir" || strings.HasPrefix(v, "--chdir=") {
-					return false, "Tether Guard: env directory change (-C/--chdir) is blocked"
+				if i >= len(curToks) {
+					unwrappedEmpty = true
+					break
 				}
-				if strings.HasPrefix(v, "-") {
-					i++
-					continue
-				}
-				break
-			}
-			if i >= len(args) {
+				curToks = curToks[i:]
 				continue
 			}
-			bin = filepath.Base(args[i].val)
-			args = args[i+1:]
+			nextToks := unwrapWrapperTokens(curToks)
+			if len(nextToks) == len(curToks) {
+				break
+			}
+			curToks = nextToks
+			if len(curToks) == 0 {
+				unwrappedEmpty = true
+				break
+			}
 		}
+		if unwrappedEmpty || len(curToks) == 0 {
+			continue
+		}
+		curToks, envOK = stripSafeEnvAssignments(curToks)
+		if !envOK || len(curToks) == 0 {
+			return false, "Tether Guard: dangerous environment assignment or empty command is blocked"
+		}
+		bin := filepath.Base(curToks[0].val)
+		args := curToks[1:]
 
 		if bin == "cd" {
 			if len(args) != 1 {
@@ -817,6 +839,23 @@ func checkGlobArg(globVal string, singleQuoted bool, absRoot, curDir string, mou
 		return false, fmt.Sprintf("Tether Guard: glob %q can match protected secret or ignored paths", globVal)
 	}
 	if singleQuoted {
+		// Single-quoted globs are still expanded by search tools (find -name, grep --include).
+		// Check whether the pattern matches any existing ignored/secret file in curDir or user rules.
+		if matches, err := filepath.Glob(filepath.Join(curDir, globVal)); err == nil {
+			for _, m := range matches {
+				if ok, reason := authorizeShellPath(m, absRoot, curDir, mountEngine, authorize, mount.OpRead, true); !ok {
+					return false, reason
+				}
+			}
+		}
+		for _, r := range userRules {
+			if !r.Enabled || r.Invalid != "" || r.Negated || r.IsRegex {
+				continue
+			}
+			if ok, _ := filepath.Match(globVal, filepath.Base(r.Pattern)); ok {
+				return false, fmt.Sprintf("Tether Guard: glob %q can match ignored rule %q", globVal, r.Pattern)
+			}
+		}
 		return true, ""
 	}
 
@@ -1821,4 +1860,315 @@ func isSafeValidationNpx(args []shellToken) bool {
 		return true
 	}
 	return false
+}
+
+// IsDestructiveCommand reports whether cmdStr contains any destructive file or
+// git operation that must never be silently auto-approved or covered by a
+// standing prefix/session grant.
+func IsDestructiveCommand(cmdStr string) (bool, string) {
+	return isDestructiveCommandDepth(cmdStr, 0)
+}
+
+func isDestructiveCommandDepth(cmdStr string, depth int) (bool, string) {
+	if depth > 4 {
+		return true, "nested shell indirection exceeded depth"
+	}
+	trimmed := strings.TrimSpace(cmdStr)
+	if trimmed == "" {
+		return false, ""
+	}
+
+	rawSegs, ok := splitShellSegments(trimmed)
+	if !ok || len(rawSegs) == 0 {
+		rawSegs = fallbackSplitSegments(trimmed)
+	}
+
+	for _, seg := range rawSegs {
+		toks, tokOK := tokenizeShellSegment(seg)
+		if !tokOK || len(toks) == 0 {
+			toks = fallbackTokenizeSegment(seg)
+		}
+		if len(toks) == 0 {
+			continue
+		}
+		toks = stripRedirectionTokensForInspect(toks)
+		toks = stripLeadingAssignments(toks)
+		if len(toks) == 0 {
+			continue
+		}
+		if bad, reason := classifyDestructiveArgv(toks, depth); bad {
+			return true, reason
+		}
+	}
+	return false, ""
+}
+
+func fallbackSplitSegments(cmd string) []string {
+	var out []string
+	var cur strings.Builder
+	flush := func() {
+		if s := strings.TrimSpace(cur.String()); s != "" {
+			out = append(out, s)
+		}
+		cur.Reset()
+	}
+	for i := 0; i < len(cmd); i++ {
+		c := cmd[i]
+		if c == '\n' || c == ';' || c == '|' {
+			flush()
+			if c == '|' && i+1 < len(cmd) && cmd[i+1] == '|' {
+				i++
+			}
+			continue
+		}
+		if c == '&' && i+1 < len(cmd) && cmd[i+1] == '&' {
+			flush()
+			i++
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	flush()
+	return out
+}
+
+func fallbackTokenizeSegment(seg string) []shellToken {
+	fields := strings.Fields(seg)
+	out := make([]shellToken, 0, len(fields))
+	for _, f := range fields {
+		out = append(out, shellToken{val: strings.Trim(f, `"'`), unquoted: true})
+	}
+	return out
+}
+
+func stripRedirectionTokensForInspect(toks []shellToken) []shellToken {
+	out := make([]shellToken, 0, len(toks))
+	for i := 0; i < len(toks); i++ {
+		t := toks[i]
+		if t.unquoted && strings.ContainsAny(t.val, "<>") {
+			if t.val == ">" || t.val == ">>" || t.val == "<" || t.val == "1>" || t.val == "1>>" || t.val == "2>" || t.val == "2>>" || t.val == "&>" || t.val == "&>>" {
+				i++
+			}
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+func stripLeadingAssignments(toks []shellToken) []shellToken {
+	i := 0
+	for i < len(toks) {
+		v := toks[i].val
+		eq := strings.IndexByte(v, '=')
+		if eq <= 0 || !isEnvIdentifier(v[:eq]) {
+			break
+		}
+		i++
+	}
+	if i >= len(toks) {
+		return nil
+	}
+	return toks[i:]
+}
+
+func unwrapWrapperTokens(toks []shellToken) []shellToken {
+	for len(toks) > 0 {
+		bin := filepath.Base(toks[0].val)
+		switch bin {
+		case "command", "nohup", "time":
+			i := 1
+			for i < len(toks) && strings.HasPrefix(toks[i].val, "-") {
+				i++
+			}
+			toks = toks[i:]
+		case "sudo", "env", "nice", "stdbuf", "timeout":
+			i := 1
+			if bin == "timeout" && i < len(toks) && !strings.HasPrefix(toks[i].val, "-") {
+				i++
+			}
+			for i < len(toks) {
+				v := toks[i].val
+				if v == "--" {
+					i++
+					break
+				}
+				if strings.HasPrefix(v, "-") {
+					i++
+					if (v == "-u" || v == "-g" || v == "-n" || v == "-C" || v == "-i" || v == "-o" || v == "-e" || v == "-k" || v == "-s") && i < len(toks) {
+						i++
+					}
+					continue
+				}
+				if bin == "env" && strings.Contains(v, "=") {
+					i++
+					continue
+				}
+				if bin == "timeout" && i == 1 {
+					i++
+					continue
+				}
+				break
+			}
+			toks = toks[i:]
+		default:
+			return toks
+		}
+	}
+	return toks
+}
+
+func classifyDestructiveArgv(toks []shellToken, depth int) (bool, string) {
+	toks = unwrapWrapperTokens(toks)
+	toks = stripLeadingAssignments(toks)
+	if len(toks) == 0 {
+		return false, ""
+	}
+	bin := filepath.Base(toks[0].val)
+	args := toks[1:]
+
+	if isPOSIXShellBin(bin) {
+		if idx, ok, _ := parsePOSIXShellCommandFlag(bin, args); ok && idx >= 0 && idx < len(args) {
+			return isDestructiveCommandDepth(args[idx].val, depth+1)
+		}
+		for i := 0; i < len(args); i++ {
+			if (args[i].val == "-c" || strings.HasSuffix(args[i].val, "c") && strings.HasPrefix(args[i].val, "-") && !strings.HasPrefix(args[i].val, "--")) && i+1 < len(args) {
+				return isDestructiveCommandDepth(args[i+1].val, depth+1)
+			}
+		}
+		return false, ""
+	}
+
+	switch bin {
+	case "rm", "rmdir", "unlink", "shred", "truncate":
+		return true, "destructive file deletion/truncation (" + bin + ")"
+	case "xargs":
+		i := 0
+		for i < len(args) && strings.HasPrefix(args[i].val, "-") {
+			v := args[i].val
+			i++
+			if (v == "-I" || v == "-L" || v == "-n" || v == "-P" || v == "-s" || v == "-d" || v == "-E" || v == "-a") && i < len(args) {
+				i++
+			}
+		}
+		if i < len(args) {
+			return classifyDestructiveArgv(args[i:], depth+1)
+		}
+		return false, ""
+	case "find", "fd", "fdfind":
+		for i := 0; i < len(args); i++ {
+			low := strings.ToLower(args[i].val)
+			if low == "-delete" {
+				return true, "destructive find -delete"
+			}
+			if low == "-exec" || low == "-execdir" || low == "-ok" || low == "-okdir" || low == "-x" || low == "-xargs" || args[i].val == "-X" {
+				var sub []shellToken
+				for j := i + 1; j < len(args); j++ {
+					if args[j].val == ";" || args[j].val == "+" || args[j].val == `\;` {
+						break
+					}
+					sub = append(sub, args[j])
+				}
+				if len(sub) > 0 {
+					if bad, _ := classifyDestructiveArgv(sub, depth+1); bad {
+						return true, "destructive exec deletion"
+					}
+				}
+			}
+		}
+		return false, ""
+	case "git":
+		return classifyDestructiveGit(args)
+	}
+	return false, ""
+}
+
+func classifyDestructiveGit(args []shellToken) (bool, string) {
+	i := 0
+	for i < len(args) {
+		v := args[i].val
+		if v == "--" {
+			i++
+			break
+		}
+		if !strings.HasPrefix(v, "-") {
+			break
+		}
+		i++
+		if v == "-C" || v == "-c" || v == "--git-dir" || v == "--work-tree" || v == "--namespace" || v == "--exec-path" {
+			if i < len(args) {
+				i++
+			}
+		}
+	}
+	if i >= len(args) {
+		return false, ""
+	}
+	sub := args[i].val
+	subArgs := args[i+1:]
+
+	hasFlag := func(names ...string) bool {
+		for _, a := range subArgs {
+			for _, n := range names {
+				if a.val == n {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	hasShortFlag := func(ch rune) bool {
+		for _, a := range subArgs {
+			if strings.HasPrefix(a.val, "-") && !strings.HasPrefix(a.val, "--") && len(a.val) > 1 {
+				if strings.ContainsRune(a.val[1:], ch) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	switch sub {
+	case "reset":
+		if hasFlag("--hard", "--merge", "--keep") {
+			return true, "destructive git reset"
+		}
+	case "checkout":
+		if hasFlag("--", ".", "--force") || hasShortFlag('f') {
+			return true, "destructive git checkout"
+		}
+	case "switch":
+		if hasFlag("--force", "--discard-changes") || hasShortFlag('f') {
+			return true, "destructive git switch"
+		}
+	case "restore":
+		staged := hasFlag("--staged") || hasShortFlag('S')
+		worktree := hasFlag("--worktree") || hasShortFlag('W')
+		if !staged || worktree {
+			return true, "destructive git restore"
+		}
+	case "clean":
+		if !hasFlag("--dry-run") && !hasShortFlag('n') {
+			return true, "destructive git clean"
+		}
+	case "stash":
+		for _, a := range subArgs {
+			if strings.HasPrefix(a.val, "-") {
+				continue
+			}
+			if a.val == "drop" || a.val == "clear" {
+				return true, "destructive git stash " + a.val
+			}
+			break
+		}
+	case "branch":
+		if hasShortFlag('D') || ((hasFlag("--delete") || hasShortFlag('d')) && (hasFlag("--force") || hasShortFlag('f'))) {
+			return true, "destructive git branch delete"
+		}
+	case "push":
+		if hasFlag("--force", "--force-with-lease", "--force-if-includes", "--delete") || hasShortFlag('f') || hasShortFlag('d') {
+			return true, "destructive git push"
+		}
+	}
+	return false, ""
 }
