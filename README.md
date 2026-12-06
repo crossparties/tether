@@ -1,8 +1,8 @@
 # ⚓ Tether
 
-**The Local-First Memory & Safety Substrate for AI Coding Agents**
+**The Local-First Coding Agent, Memory & Safety Substrate**
 
-Tether anchors AI coding agents (Antigravity CLI, Claude Code, Cursor) to your local repository. It provides persistent project memory and enforceable plan-vs-code guardrails—with **zero cloud dependency** and **zero data leaving your machine**.
+Tether is a single, zero-CGO Go binary with an embedded Svelte 5 Web UI, interactive TUI, MCP server/client, and enforceable `plan` / `code` / `review` guardrails. It works both as a standalone coding agent and as a local memory/safety layer for external agents (Antigravity CLI, Claude Code, Cursor)—with **zero cloud dependency** and **zero data leaving your machine**.
 
 ---
 
@@ -10,10 +10,10 @@ Tether anchors AI coding agents (Antigravity CLI, Claude Code, Cursor) to your l
 
 | Without Tether | With Tether |
 | :--- | :--- |
-| **Amnesiac Sessions**: Context, architectural decisions, and bug history vanish whenever a session closes. | **Continuous Project Memory**: Tether remembers your stack, decisions, and tasks locally across restarts and agents. |
-| **Premature Code Edits**: Agents mutate production code before architectural specs are agreed upon. | **Plan vs Code Guardrails**: Lock the repository into `plan` mode. Tether safely blocks code mutations until you approve. |
-| **Cloud Memory Risks**: Third-party memory services send your proprietary codebase metadata to external servers. | **100% Local Sovereignty**: All state lives inside your project's local `.gitignore`'d SQLite database. |
-| **Permission Prompt Spam**: Agents trigger endless confirmation dialogs when trying to query project state. | **Frictionless Integration**: Pre-approved MCP and lifecycle hooks allow instant, seamless agent execution. |
+| **Amnesiac Sessions**: Context, decisions, and history vanish on restart. | **Persistent Local Memory**: Threads, decisions, and tasks persist in `.tether/session.db` (SQLite WAL) and reload automatically across restarts. |
+| **Premature or Unchecked Edits**: Agents mutate files or run risky commands without oversight. | **Guardrails & Approvals**: Enforce `plan`, `code`, and `review` modes, `.tether/ignore` secret/mount rules, per-file `guarded` approvals, and 1-click snapshot `/undo`. |
+| **Cloud Memory Risks**: Third-party services upload codebase metadata off-machine. | **100% Local Sovereignty**: Single static binary (`CGO_ENABLED=0`), local SQLite storage, and credentials kept in `~/.config/tether/credentials.json` (`0600`). |
+| **Heavy Setup**: Docker containers or multi-runtime stacks just to run a local agent UI. | **Zero-Dependency Runtime**: Embedded Web UI (`tether web`), built-in terminal, and MCP tooling ship inside one binary. |
 
 ---
 
@@ -21,11 +21,22 @@ Tether anchors AI coding agents (Antigravity CLI, Claude Code, Cursor) to your l
 
 ### 1. Install Tether
 
+Requires Go 1.26+:
+
 ```bash
-go install github.com/crossparties/tether/cmd/tether@latest
+go install github.com/crossparties/tether@latest
 ```
 
-*(Or download the prebuilt binary from [Releases](https://github.com/crossparties/tether/releases))*
+*(Legacy path `go install github.com/crossparties/tether/cmd/tether@latest` also remains supported. Or download a prebuilt binary from [Releases](https://github.com/crossparties/tether/releases).)*
+
+**Build & install from a local clone:**
+
+```bash
+# Optional: rebuild embedded Web UI assets if you modified web/src/
+cd web && npm ci && npm run build && cd ..
+
+CGO_ENABLED=0 go install .
+```
 
 ### 2. Initialize in Your Project
 
@@ -35,17 +46,28 @@ Run inside any Git repository:
 tether init
 ```
 
-Tether detects your project's tech stack, initializes local storage, and updates `.gitignore`.
+Tether detects your tech stack, initializes `.tether/session.db`, `.tether/cache.db`, and `.tether/ignore`, and updates `.gitignore`.
 
-### 3. Connect to Your AI Agent
-
-Wire Tether into your preferred coding agent:
+### 3. Configure an AI Provider & Start
 
 ```bash
-# For Google Antigravity CLI (agy)
+# Option A: Launch the local Web UI (setup, chat, file mounts, diffs, undo, terminal)
+tether web
+
+# Option B: Interactive CLI setup + terminal TUI
+tether setup
+tether
+```
+
+### 4. Connect External AI Agents (Optional)
+
+Wire Tether's MCP server and lifecycle hooks into your preferred coding agent:
+
+```bash
+# Google Antigravity CLI (agy)
 tether install agy
 
-# For Anthropic Claude Code
+# Anthropic Claude Code
 tether install claude
 ```
 
@@ -57,33 +79,18 @@ tether doctor
 
 ---
 
-## 🚀 How It Works
-
-Once wired, Tether runs silently in the background:
-
-### 1. Automatic Memory Injection
-When you start a new conversation turn or ask *"Where were we?"*, Tether automatically provides your agent with active tasks, recent architectural decisions, and stack conventions—without wasting prompt tokens.
-
-### 2. Plan Mode vs. Code Mode
-Keep your agents disciplined:
+## 🚀 Governance Modes
 
 ```bash
-# Switch to Plan Mode: Agents can write specs in docs/, but cannot mutate source code
+# Plan mode: codebase writes blocked (plan artifacts only)
 tether mode plan
 
-# Switch to Code Mode: Full implementation unlocked
+# Code mode: full implementation unlocked with automatic undo snapshots
 tether mode code
+
+# Review mode: strict read-only audit mode
+tether mode review
 ```
-
-Agents can also switch modes programmatically once an implementation plan is approved.
-
-### 3. Check Real-Time Project Status
-
-```bash
-tether status
-```
-
-Displays your active session ID, governance mode, tech stack, and pending task list.
 
 ---
 
@@ -91,27 +98,34 @@ Displays your active session ID, governance mode, tech stack, and pending task l
 
 | Command | Description |
 | :--- | :--- |
-| `tether init` | Initialize Tether in the current repository |
-| `tether status` | Display real-time substrate dashboard & active tasks |
-| `tether mode [plan\|code]` | Inspect or switch active governance mode |
-| `tether doctor` | Run environment, database, and agent wiring diagnostics |
-| `tether install [agent]` | Automatically wire Tether into agent configuration (`agy`, `claude`) |
+| `tether [prompt]` | Launch interactive TUI or run a prompt directly (`run` / `agent` / `chat` / `tui`) |
+| `tether web` | Start the localhost embedded Web UI (`127.0.0.1`, ephemeral port by default) |
+| `tether setup` | Configure global API keys, providers, and default model |
+| `tether init` | Initialize `.tether/` storage, ignore rules, and `.gitignore` in the current repo |
+| `tether mode [plan\|code\|review]` | Inspect or switch active governance mode |
+| `tether undo` | Restore workspace files from recorded turn snapshots |
+| `tether status` | Display active session ID, mode, tech stack, and pending tasks |
+| `tether mcp` | Run Tether MCP server or manage external MCP server configurations |
+| `tether hook` | Execute lifecycle hook checks (`PreToolUse`, `PostToolUse`, `PreInvocation`) |
+| `tether doctor` | Run environment, database, ignore-rule, and agent wiring diagnostics |
+| `tether install [agent]` | Wire Tether into external agent configs (`agy`, `claude`) |
 | `tether version` | Display current Tether version |
 
 ---
 
 ## 🧩 Compatibility
 
-- **Google Antigravity CLI (`agy`)**: Full support (MCP server + lifecycle hooks)
-- **Anthropic Claude Code**: Full support (MCP server + hooks)
+- **Standalone**: Embedded Web UI (`tether web`) & Terminal TUI (`tether`)
+- **Google Antigravity CLI (`agy`)**: MCP server + lifecycle hooks
+- **Anthropic Claude Code**: MCP server + lifecycle hooks
 - **Cursor / VS Code**: MCP server integration
-- **Platform**: Linux, macOS, Windows
+- **Platforms**: Linux, macOS, Windows
 
 ---
 
 ## 📚 Deep Dive
 
-Interested in how Tether works under the hood (WAL storage engine, lifecycle hooks, process isolation)?  
+Interested in how Tether works under the hood (SQLite WAL storage, KV-cache prefix stability, 5-point `.tether/ignore` enforcement, process isolation)?
 Check out the [Architecture Specification](docs/architecture.md).
 
 ---

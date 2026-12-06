@@ -2,20 +2,28 @@ package core
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
+	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/crossparties/tether/internal/mount"
 	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
 )
 
-// Engine is the core Tether engine managing sessions, guardrails, and project memory
+// Engine is the core Tether engine managing sessions, guardrails, and project memory.
 type Engine struct {
-	DB        *sql.DB
+	DB        *sql.DB // Write handle for .tether/session.db (kept for compatibility; equals writeDB)
+	writeDB   *sql.DB
+	readDB    *sql.DB
+	cacheDB   *sql.DB
 	Workspace string
 	SessionID string
 	Branch    string
@@ -23,7 +31,41 @@ type Engine struct {
 	mode      string // "code" | "plan" — backed by SQLite
 }
 
-// DetectGitBranch reads .git/HEAD directly with <0.1ms latency
+// WriteDB returns the serialized write connection pool for .tether/session.db.
+func (e *Engine) WriteDB() *sql.DB { return e.writeDB }
+
+// ReadDB returns the concurrent read-only (query_only=ON) pool for .tether/session.db.
+func (e *Engine) ReadDB() *sql.DB { return e.readDB }
+
+// CacheDB returns the connection handle for .tether/cache.db.
+func (e *Engine) CacheDB() *sql.DB { return e.cacheDB }
+
+// OpenReadOnlyDB opens a SQLite database in strict read-only (mode=ro, query_only=ON) mode.
+// When the WAL sidecar is absent or empty (e.g. closed DB scanned by `tether doctor`),
+// immutable=1 prevents SQLite from creating a `-shm` file in a read-only probe.
+func OpenReadOnlyDB(dbPath string) (*sql.DB, error) {
+	dsn := sqliteDSN(dbPath, true)
+	if walInfo, err := os.Stat(dbPath + "-wal"); err != nil || walInfo.Size() == 0 {
+		dsn += "&immutable=1"
+	}
+	return sql.Open("sqlite", dsn)
+}
+
+// Mount returns a Mount Engine bound to this Engine's workspace and SQLite pools.
+func (e *Engine) Mount() *mount.Engine {
+	m := mount.NewEngine(e.Workspace)
+	if e.readDB != nil || e.writeDB != nil {
+		m.BindDB(e.readDB, e.writeDB)
+	}
+	return m
+}
+
+// EnsureGitignore ensures .tether runtime artifacts are ignored in .gitignore.
+func (e *Engine) EnsureGitignore() error {
+	return e.ensureGitignore()
+}
+
+// DetectGitBranch reads .git/HEAD directly with <0.1ms latency.
 func DetectGitBranch(workspace string) string {
 	headPath := filepath.Join(workspace, ".git", "HEAD")
 	data, err := os.ReadFile(headPath)
@@ -40,69 +82,179 @@ func DetectGitBranch(workspace string) string {
 	return "default"
 }
 
-// SchemaVersion tracks the database schema version for fast-path startup
-const SchemaVersion = 2
+// SchemaVersion tracks the database schema version for fast-path startup.
+// Bump this whenever the migrate() schema gains a table: migrate() exits early
+// when PRAGMA user_version >= SchemaVersion, so a new CREATE TABLE without a
+// bump is silently never executed on existing databases.
+const SchemaVersion = 5
 
-// NewEngine creates a new engine for the given workspace with optimized SQLite connection
+func sqliteDSN(path string, readOnly bool) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = path
+	}
+	q := url.Values{}
+	q.Set("_busy_timeout", "5000")
+	q.Add("_pragma", "cache_size=-10000")
+	q.Add("_pragma", "temp_store=MEMORY")
+	q.Add("_pragma", "mmap_size=67108864")
+	if readOnly {
+		q.Set("mode", "ro")
+		q.Set("_query_only", "on")
+	} else {
+		q.Set("_journal_mode", "WAL")
+		q.Set("_synchronous", "NORMAL")
+		q.Set("_foreign_keys", "on")
+		q.Add("_pragma", "wal_autocheckpoint=1000")
+	}
+	return (&url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(abs),
+		RawQuery: q.Encode(),
+	}).String()
+}
+
+// legacyCheckpointBusyTimeoutMs bounds how long legacy WAL checkpointing waits
+// for concurrent readers/writers; overridden only in unit tests.
+var legacyCheckpointBusyTimeoutMs = 5000
+
+// migrateLegacySessionDB atomically moves <root>/session.db to <root>/.tether/session.db
+// after checkpointing any pending WAL frames so no v0.2 state is lost.
+func migrateLegacySessionDB(workspace, sessionDBPath string) (migrated bool, err error) {
+	if _, statErr := os.Stat(sessionDBPath); statErr == nil {
+		return false, nil
+	} else if !os.IsNotExist(statErr) {
+		return false, statErr
+	}
+
+	legacyDBPath := filepath.Join(workspace, "session.db")
+	legacyInfo, err := os.Stat(legacyDBPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	_, walErr := os.Stat(legacyDBPath + "-wal")
+	hasWAL := walErr == nil
+
+	if legacyInfo.Size() > 0 || hasWAL {
+		u, parseErr := url.Parse(sqliteDSN(legacyDBPath, false))
+		if parseErr != nil {
+			return false, parseErr
+		}
+		q := u.Query()
+		q.Set("_busy_timeout", fmt.Sprintf("%d", legacyCheckpointBusyTimeoutMs))
+		u.RawQuery = q.Encode()
+
+		legacyDB, openErr := sql.Open("sqlite", u.String())
+		if openErr != nil {
+			return false, fmt.Errorf("open legacy session.db: %w", openErr)
+		}
+		var busy, logFrames, ckptFrames int
+		ckptErr := legacyDB.QueryRow("PRAGMA wal_checkpoint(TRUNCATE);").Scan(&busy, &logFrames, &ckptFrames)
+		closeErr := legacyDB.Close()
+		if ckptErr != nil {
+			return false, fmt.Errorf("checkpoint legacy session.db before migration: %w", ckptErr)
+		}
+		if busy != 0 {
+			return false, fmt.Errorf("checkpoint legacy session.db: database is busy (busy=%d, log=%d, checkpointed=%d); close active tether processes and retry", busy, logFrames, ckptFrames)
+		}
+		if closeErr != nil {
+			return false, fmt.Errorf("close legacy session.db: %w", closeErr)
+		}
+	}
+
+	if err := os.Rename(legacyDBPath, sessionDBPath); err != nil {
+		return false, fmt.Errorf("move legacy session.db to .tether/: %w", err)
+	}
+	_ = os.Remove(legacyDBPath + "-wal")
+	_ = os.Remove(legacyDBPath + "-shm")
+	return true, nil
+}
+
+// NewEngine creates a new engine for the given workspace with Dual-Pool WAL connections
+// for .tether/session.db and a dedicated .tether/cache.db handle.
 func NewEngine(workspace string) (*Engine, error) {
-	dbPath := filepath.Join(workspace, "session.db")
+	tetherDir := filepath.Join(workspace, ".tether")
+	if err := os.MkdirAll(tetherDir, 0755); err != nil {
+		return nil, fmt.Errorf("create .tether directory: %w", err)
+	}
+
+	sessionDBPath := filepath.Join(tetherDir, "session.db")
+	cacheDBPath := filepath.Join(tetherDir, "cache.db")
+
+	migratedLegacy, err := migrateLegacySessionDB(workspace, sessionDBPath)
+	if err != nil {
+		return nil, err
+	}
+
 	dbExisted := false
-	if fi, err := os.Stat(dbPath); err == nil && fi.Size() > 0 {
+	if fi, statErr := os.Stat(sessionDBPath); statErr == nil && fi.Size() > 0 {
 		dbExisted = true
 	}
 
-	db, err := sql.Open("sqlite", dbPath)
+	writeDB, err := sql.Open("sqlite", sqliteDSN(sessionDBPath, false))
 	if err != nil {
-		return nil, fmt.Errorf("open session.db: %w", err)
+		return nil, fmt.Errorf("open .tether/session.db write pool: %w", err)
 	}
+	// Serialize writes through a single connection to eliminate SQLITE_BUSY in-process.
+	writeDB.SetMaxOpenConns(1)
+	writeDB.SetMaxIdleConns(1)
 
-	// 1. Connection Pooling: single connection avoids SQLite lock contention
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-
-	// 2. High-Performance PRAGMAs:
-	// - WAL mode: concurrent readers + writer
-	// - synchronous=NORMAL: reduces disk fsync by ~95% in WAL mode, 100% crash-safe
-	// - busy_timeout=5000: wait up to 5s if locked by another process
-	// - cache_size=-10000: 10MB page cache in RAM
-	// - temp_store=MEMORY: temp tables/indices in RAM
-	// - mmap_size=67108864: 64MB memory-mapped I/O
-	// - wal_autocheckpoint=1000: keep WAL file compact
-	pragmas := `
-		PRAGMA journal_mode=WAL;
-		PRAGMA synchronous=NORMAL;
-		PRAGMA busy_timeout=5000;
-		PRAGMA cache_size=-10000;
-		PRAGMA temp_store=MEMORY;
-		PRAGMA mmap_size=67108864;
-		PRAGMA wal_autocheckpoint=1000;
-	`
-	if _, err := db.Exec(pragmas); err != nil {
-		_, _ = db.Exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")
-	}
-
-	branch := DetectGitBranch(workspace)
 	e := &Engine{
-		DB:        db,
+		DB:        writeDB,
+		writeDB:   writeDB,
 		Workspace: workspace,
-		Branch:    branch,
+		Branch:    DetectGitBranch(workspace),
 		mode:      "code",
 	}
 
+	// Run schema migration on writeDB before opening the read-only pool so the
+	// database file and WAL sidecars always exist before readDB attaches.
 	if err := e.migrate(); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("migrate: %w", err)
+		writeDB.Close()
+		return nil, fmt.Errorf("migrate session.db: %w", err)
 	}
 
-	if !dbExisted {
+	readDB, err := sql.Open("sqlite", sqliteDSN(sessionDBPath, true))
+	if err != nil {
+		writeDB.Close()
+		return nil, fmt.Errorf("open .tether/session.db read pool: %w", err)
+	}
+	readDB.SetMaxOpenConns(8)
+	readDB.SetMaxIdleConns(4)
+	if err := readDB.Ping(); err != nil {
+		readDB.Close()
+		writeDB.Close()
+		return nil, fmt.Errorf("ping .tether/session.db read pool: %w", err)
+	}
+	e.readDB = readDB
+
+	cacheDB, err := sql.Open("sqlite", sqliteDSN(cacheDBPath, false))
+	if err != nil {
+		readDB.Close()
+		writeDB.Close()
+		return nil, fmt.Errorf("open .tether/cache.db: %w", err)
+	}
+	cacheDB.SetMaxOpenConns(1)
+	cacheDB.SetMaxIdleConns(1)
+	e.cacheDB = cacheDB
+
+	if err := e.migrateCache(); err != nil {
+		_ = e.Close()
+		return nil, fmt.Errorf("migrate cache.db: %w", err)
+	}
+
+	if !dbExisted || migratedLegacy {
 		if err := e.ensureGitignore(); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: could not update .gitignore: %v\n", err)
 		}
 	}
 
-	// Load or create active session
 	if err := e.loadOrCreateSession(); err != nil {
-		db.Close()
+		_ = e.Close()
 		return nil, fmt.Errorf("session: %w", err)
 	}
 
@@ -110,18 +262,80 @@ func NewEngine(workspace string) (*Engine, error) {
 }
 
 func (e *Engine) Close() error {
-	if e.DB != nil {
-		return e.DB.Close()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var errs []error
+	if e.readDB != nil {
+		if err := e.readDB.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		e.readDB = nil
 	}
-	return nil
+	if e.writeDB != nil {
+		_, _ = e.writeDB.Exec("PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);")
+		if err := e.writeDB.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		e.writeDB = nil
+		e.DB = nil
+	}
+	if e.cacheDB != nil {
+		_, _ = e.cacheDB.Exec("PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);")
+		if err := e.cacheDB.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		e.cacheDB = nil
+	}
+	return errors.Join(errs...)
 }
 
-// migrate creates all required tables (fast-paths if schema is already up-to-date)
+// requiredTables lists every table migrate() is responsible for in session.db.
+// The fast path only trusts PRAGMA user_version when these all actually exist,
+// so a database whose version was bumped without its DDL running gets repaired
+// instead of silently staying broken.
+var requiredTables = []string{
+	"sessions",
+	"session_context",
+	"decisions",
+	"learned_patterns",
+	"project_settings",
+	"todos",
+	"approval_grants",
+	"conversation_threads",
+	"conversation_events",
+	"crew_sessions",
+	"mounted_files",
+	"mount_ignore_rules",
+	"api_keys_meta",
+}
+
+// missingTables returns the required tables absent from session.db.
+func (e *Engine) missingTables() ([]string, error) {
+	var missing []string
+	for _, table := range requiredTables {
+		var name string
+		err := e.writeDB.QueryRow(
+			"SELECT name FROM sqlite_master WHERE type='table' AND name = ?", table).Scan(&name)
+		if err == sql.ErrNoRows {
+			missing = append(missing, table)
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return missing, nil
+}
+
+// migrate creates all required session.db tables and indexes (fast-paths if schema is up-to-date).
 func (e *Engine) migrate() error {
 	var currentVersion int
-	_ = e.DB.QueryRow("PRAGMA user_version;").Scan(&currentVersion)
+	_ = e.writeDB.QueryRow("PRAGMA user_version;").Scan(&currentVersion)
 	if currentVersion >= SchemaVersion {
-		return nil // fast path: schema is up to date, skip DDL overhead
+		missing, err := e.missingTables()
+		if err == nil && len(missing) == 0 {
+			return nil
+		}
 	}
 
 	schema := `
@@ -167,6 +381,127 @@ func (e *Engine) migrate() error {
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	);
 
+	CREATE TABLE IF NOT EXISTS todos (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		session_id TEXT REFERENCES sessions(id),
+		git_branch TEXT DEFAULT 'default',
+		description TEXT,
+		details TEXT DEFAULT '',
+		status TEXT DEFAULT 'pending',
+		version INTEGER DEFAULT 1,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		completed_at DATETIME
+	);
+
+	CREATE TABLE IF NOT EXISTS approval_grants (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		session_id TEXT NOT NULL,
+		path_scope TEXT NOT NULL,
+		kind TEXT NOT NULL DEFAULT 'path',
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		expires_at DATETIME
+	);
+
+	CREATE TABLE IF NOT EXISTS conversation_threads (
+		id TEXT PRIMARY KEY,
+		workspace TEXT NOT NULL DEFAULT '',
+		git_branch TEXT NOT NULL DEFAULT 'default',
+		title TEXT NOT NULL DEFAULT '',
+		mode TEXT NOT NULL DEFAULT 'code',
+		pinned_key_id TEXT NOT NULL DEFAULT '',
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE TABLE IF NOT EXISTS conversation_events (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		thread_id TEXT NOT NULL REFERENCES conversation_threads(id),
+		crew_id TEXT NOT NULL DEFAULT '',
+		seq INTEGER NOT NULL,
+		role TEXT NOT NULL,
+		usage_id TEXT NOT NULL DEFAULT 'main',
+		payload_json TEXT NOT NULL DEFAULT '{}',
+		token_est INTEGER NOT NULL DEFAULT 0,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE TABLE IF NOT EXISTS crew_sessions (
+		id TEXT PRIMARY KEY,
+		parent_thread_id TEXT NOT NULL DEFAULT '',
+		name TEXT NOT NULL DEFAULT '',
+		skill_name TEXT NOT NULL DEFAULT '',
+		purpose_category TEXT NOT NULL DEFAULT '',
+		status TEXT NOT NULL DEFAULT 'active',
+		lease_files_json TEXT NOT NULL DEFAULT '[]',
+		lease_expires_at DATETIME,
+		summary TEXT NOT NULL DEFAULT '',
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		closed_at DATETIME
+	);
+
+	CREATE TABLE IF NOT EXISTS mounted_files (
+		rel_path TEXT PRIMARY KEY,
+		access_mode TEXT NOT NULL DEFAULT 'guarded',
+		source TEXT NOT NULL DEFAULT 'rule',
+		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE TABLE IF NOT EXISTS mount_ignore_rules (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		pattern TEXT NOT NULL,
+		is_regex INTEGER NOT NULL DEFAULT 0,
+		is_builtin INTEGER NOT NULL DEFAULT 0,
+		enabled INTEGER NOT NULL DEFAULT 1,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE TABLE IF NOT EXISTS api_keys_meta (
+		key_id TEXT PRIMARY KEY,
+		provider TEXT NOT NULL DEFAULT '',
+		label TEXT NOT NULL DEFAULT '',
+		avg_ttft_ms INTEGER NOT NULL DEFAULT 0,
+		tool_error_rate REAL NOT NULL DEFAULT 0.0,
+		cache_hit_ratio REAL NOT NULL DEFAULT 0.0,
+		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE INDEX IF NOT EXISTS idx_conversation_events_thread_seq ON conversation_events(thread_id, seq);
+	CREATE INDEX IF NOT EXISTS idx_session_context_session_id ON session_context(session_id);
+	CREATE INDEX IF NOT EXISTS idx_todos_session_status ON todos(session_id, status);
+	CREATE INDEX IF NOT EXISTS idx_decisions_git_branch ON decisions(git_branch);
+	CREATE INDEX IF NOT EXISTS idx_approval_grants_session_expires ON approval_grants(session_id, expires_at);
+	`
+	if _, err := e.writeDB.Exec(schema); err != nil {
+		return err
+	}
+
+	// Non-breaking migrations for existing v1-v4 databases
+	_, _ = e.writeDB.Exec("ALTER TABLE sessions ADD COLUMN mode TEXT DEFAULT 'code';")
+	_, _ = e.writeDB.Exec("ALTER TABLE sessions ADD COLUMN git_branch TEXT DEFAULT 'default';")
+	_, _ = e.writeDB.Exec("ALTER TABLE decisions ADD COLUMN git_branch TEXT DEFAULT 'default';")
+	_, _ = e.writeDB.Exec("ALTER TABLE todos ADD COLUMN git_branch TEXT DEFAULT 'default';")
+	_, _ = e.writeDB.Exec("ALTER TABLE todos ADD COLUMN version INTEGER DEFAULT 1;")
+
+	// Drop legacy v4 tables/triggers removed in v5 (FTS cache moved to .tether/cache.db)
+	cleanup := `
+	DROP TABLE IF EXISTS pending_proposals;
+	DROP TRIGGER IF EXISTS kb_ai;
+	DROP TRIGGER IF EXISTS kb_ad;
+	DROP TRIGGER IF EXISTS kb_au;
+	DROP TABLE IF EXISTS kb_fts;
+	DROP TABLE IF EXISTS kb_documents;
+	`
+	if _, err := e.writeDB.Exec(cleanup); err != nil {
+		return err
+	}
+
+	_, _ = e.writeDB.Exec(fmt.Sprintf("PRAGMA user_version = %d;", SchemaVersion))
+	return nil
+}
+
+// migrateCache initializes .tether/cache.db tables, indexes, and FTS5 triggers.
+func (e *Engine) migrateCache() error {
+	schema := `
 	CREATE TABLE IF NOT EXISTS kb_documents (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		file_path TEXT,
@@ -176,6 +511,8 @@ func (e *Engine) migrate() error {
 		indexed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 		UNIQUE(file_path, chunk_index)
 	);
+
+	CREATE INDEX IF NOT EXISTS idx_kb_documents_path ON kb_documents(file_path);
 
 	CREATE VIRTUAL TABLE IF NOT EXISTS kb_fts USING fts5(
 		content,
@@ -198,36 +535,18 @@ func (e *Engine) migrate() error {
 		INSERT INTO kb_fts(rowid, content, file_path) VALUES (new.id, new.content, new.file_path);
 	END;
 
-	CREATE TABLE IF NOT EXISTS todos (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		session_id TEXT REFERENCES sessions(id),
-		git_branch TEXT DEFAULT 'default',
-		description TEXT,
-		details TEXT DEFAULT '',
-		status TEXT DEFAULT 'pending',
-		version INTEGER DEFAULT 1,
-		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-		completed_at DATETIME
+	CREATE TABLE IF NOT EXISTS repomap_tags (
+		file_path TEXT PRIMARY KEY,
+		mtime_ns INTEGER NOT NULL DEFAULT 0,
+		lang TEXT NOT NULL DEFAULT '',
+		tags_json TEXT NOT NULL DEFAULT '[]'
 	);
 	`
-	if _, err := e.DB.Exec(schema); err != nil {
-		return err
-	}
-
-	// Non-breaking migrations for existing databases
-	_, _ = e.DB.Exec("ALTER TABLE sessions ADD COLUMN mode TEXT DEFAULT 'code';")
-	_, _ = e.DB.Exec("ALTER TABLE sessions ADD COLUMN git_branch TEXT DEFAULT 'default';")
-	_, _ = e.DB.Exec("ALTER TABLE decisions ADD COLUMN git_branch TEXT DEFAULT 'default';")
-	_, _ = e.DB.Exec("ALTER TABLE todos ADD COLUMN git_branch TEXT DEFAULT 'default';")
-	_, _ = e.DB.Exec("ALTER TABLE todos ADD COLUMN version INTEGER DEFAULT 1;")
-
-	// Record schema version to fast-path all subsequent runs
-	_, _ = e.DB.Exec(fmt.Sprintf("PRAGMA user_version = %d;", SchemaVersion))
-
-	return nil
+	_, err := e.cacheDB.Exec(schema)
+	return err
 }
 
-// ensureGitignore adds session.db to .gitignore
+// ensureGitignore adds .tether runtime artifacts to .gitignore.
 func (e *Engine) ensureGitignore() error {
 	gitignorePath := filepath.Join(e.Workspace, ".gitignore")
 
@@ -236,11 +555,31 @@ func (e *Engine) ensureGitignore() error {
 		return err
 	}
 
-	lines := strings.Split(string(content), "\n")
-	for _, line := range lines {
-		if strings.TrimSpace(line) == "session.db" {
-			return nil // already present
+	existing := make(map[string]bool)
+	for _, line := range strings.Split(string(content), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == ".tether/" || trimmed == ".tether" {
+			return nil
 		}
+		if trimmed != "" {
+			existing[trimmed] = true
+		}
+	}
+
+	required := []string{
+		".tether/session.db*",
+		".tether/cache.db*",
+		".tether/snapshots/",
+		".tether/PLAN.md",
+	}
+	var missing []string
+	for _, entry := range required {
+		if !existing[entry] {
+			missing = append(missing, entry)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
 	}
 
 	f, err := os.OpenFile(gitignorePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
@@ -250,25 +589,25 @@ func (e *Engine) ensureGitignore() error {
 	defer f.Close()
 
 	if len(content) > 0 && !strings.HasSuffix(string(content), "\n") {
-		f.WriteString("\n")
+		if _, err := f.WriteString("\n"); err != nil {
+			return err
+		}
 	}
-	_, err = f.WriteString("session.db\n")
+	_, err = f.WriteString(strings.Join(missing, "\n") + "\n")
 	return err
 }
 
-// loadOrCreateSession loads the last active session for this branch or creates a new one
+// loadOrCreateSession loads the last active session for this branch or creates a new one.
 func (e *Engine) loadOrCreateSession() error {
-	// Try to load active session for current branch
 	var id, mode string
-	err := e.DB.QueryRow(`
+	err := e.writeDB.QueryRow(`
 		SELECT id, COALESCE(mode, 'code') FROM sessions
 		WHERE status = 'active' AND git_branch = ?
 		ORDER BY updated_at DESC LIMIT 1
 	`, e.Branch).Scan(&id, &mode)
 
 	if err == sql.ErrNoRows {
-		// Fallback: check if there's any active session without branch or default
-		err = e.DB.QueryRow(`
+		err = e.writeDB.QueryRow(`
 			SELECT id, COALESCE(mode, 'code') FROM sessions
 			WHERE status = 'active'
 			ORDER BY updated_at DESC LIMIT 1
@@ -276,8 +615,7 @@ func (e *Engine) loadOrCreateSession() error {
 	}
 
 	if err == sql.ErrNoRows {
-		// Create new session: archive old sessions (>7 days without activity)
-		_, _ = e.DB.Exec(`
+		_, _ = e.writeDB.Exec(`
 			UPDATE sessions SET status = 'archived'
 			WHERE status = 'active'
 			AND updated_at < datetime('now', '-7 days')
@@ -285,10 +623,16 @@ func (e *Engine) loadOrCreateSession() error {
 
 		id = uuid.New().String()
 		mode = "code"
-		_, err = e.DB.Exec(`INSERT INTO sessions (id, status, mode, git_branch) VALUES (?, 'active', 'code', ?)`, id, e.Branch)
+		_, err = e.writeDB.Exec(`INSERT INTO sessions (id, status, mode, git_branch) VALUES (?, 'active', 'code', ?)`, id, e.Branch)
 		if err != nil {
 			return err
 		}
+		e.SessionID = id
+		e.mode = mode
+		e.adoptPreviousTODOs(id)
+
+		_, _ = e.writeDB.Exec(`UPDATE sessions SET updated_at = CURRENT_TIMESTAMP, git_branch = ? WHERE id = ?`, e.Branch, id)
+		return nil
 	} else if err != nil {
 		return err
 	}
@@ -296,40 +640,85 @@ func (e *Engine) loadOrCreateSession() error {
 	e.SessionID = id
 	e.mode = mode
 
-	// Touch updated_at and update branch
-	_, _ = e.DB.Exec(`UPDATE sessions SET updated_at = CURRENT_TIMESTAMP, git_branch = ? WHERE id = ?`, e.Branch, id)
-
+	_, _ = e.writeDB.Exec(`UPDATE sessions SET updated_at = CURRENT_TIMESTAMP, git_branch = ? WHERE id = ?`, e.Branch, id)
 	return nil
+}
+
+// adoptPreviousTODOs carries open work forward into a freshly created session.
+func (e *Engine) adoptPreviousTODOs(newSessionID string) {
+	rows, err := e.readDB.Query(`
+		SELECT id, description, details FROM todos
+		WHERE status = 'pending'
+		  AND session_id <> ?
+		  AND session_id IN (SELECT id FROM sessions WHERE git_branch = ?)
+		ORDER BY id
+	`, newSessionID, e.Branch)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+
+	type pendingTodo struct {
+		id          int
+		description string
+		details     string
+	}
+	var carry []pendingTodo
+	for rows.Next() {
+		var t pendingTodo
+		if err := rows.Scan(&t.id, &t.description, &t.details); err != nil {
+			return
+		}
+		carry = append(carry, t)
+	}
+	if err := rows.Err(); err != nil || len(carry) == 0 {
+		return
+	}
+
+	for _, t := range carry {
+		details := t.details
+		if details != "" {
+			details += "\n\n"
+		}
+		details += fmt.Sprintf("(carried over from todo #%d)", t.id)
+		if _, err := e.writeDB.Exec(`
+			INSERT INTO todos (session_id, git_branch, description, details, status)
+			VALUES (?, ?, ?, ?, 'pending')
+		`, newSessionID, e.Branch, t.description, details); err != nil {
+			continue
+		}
+		_, _ = e.writeDB.Exec(`UPDATE todos SET status = 'carried' WHERE id = ?`, t.id)
+	}
 }
 
 // --- Session Operations ---
 
 func (e *Engine) CompleteSession() error {
-	_, err := e.DB.Exec(`UPDATE sessions SET status = 'completed', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, e.SessionID)
+	_, err := e.writeDB.Exec(`UPDATE sessions SET status = 'completed', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, e.SessionID)
 	return err
 }
 
 func (e *Engine) GetSessionSummary() (string, error) {
 	var summary string
-	err := e.DB.QueryRow(`SELECT COALESCE(summary, '') FROM sessions WHERE id = ?`, e.SessionID).Scan(&summary)
+	err := e.readDB.QueryRow(`SELECT COALESCE(summary, '') FROM sessions WHERE id = ?`, e.SessionID).Scan(&summary)
 	return summary, err
 }
 
 func (e *Engine) SetSessionSummary(summary string) error {
-	_, err := e.DB.Exec(`UPDATE sessions SET summary = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, summary, e.SessionID)
+	_, err := e.writeDB.Exec(`UPDATE sessions SET summary = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, summary, e.SessionID)
 	return err
 }
 
 // --- Context Operations ---
 
 func (e *Engine) AddContext(agent, role, content string) error {
-	_, err := e.DB.Exec(`INSERT INTO session_context (session_id, agent, role, content) VALUES (?, ?, ?, ?)`,
+	_, err := e.writeDB.Exec(`INSERT INTO session_context (session_id, agent, role, content) VALUES (?, ?, ?, ?)`,
 		e.SessionID, agent, role, content)
 	return err
 }
 
 func (e *Engine) GetRecentContext(limit int) ([]ContextEntry, error) {
-	rows, err := e.DB.Query(`
+	rows, err := e.readDB.Query(`
 		SELECT agent, role, content, created_at FROM session_context
 		WHERE session_id = ?
 		ORDER BY created_at DESC LIMIT ?
@@ -347,13 +736,16 @@ func (e *Engine) GetRecentContext(limit int) ([]ContextEntry, error) {
 		}
 		entries = append(entries, entry)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return entries, nil
 }
 
 // --- Project Settings ---
 
 func (e *Engine) SetProjectSetting(key, value string) error {
-	_, err := e.DB.Exec(`
+	_, err := e.writeDB.Exec(`
 		INSERT INTO project_settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
 	`, key, value)
@@ -362,7 +754,7 @@ func (e *Engine) SetProjectSetting(key, value string) error {
 
 func (e *Engine) GetProjectSetting(key string) (string, error) {
 	var value string
-	err := e.DB.QueryRow(`SELECT value FROM project_settings WHERE key = ?`, key).Scan(&value)
+	err := e.readDB.QueryRow(`SELECT value FROM project_settings WHERE key = ?`, key).Scan(&value)
 	if err == sql.ErrNoRows {
 		return "", nil
 	}
@@ -370,7 +762,7 @@ func (e *Engine) GetProjectSetting(key string) (string, error) {
 }
 
 func (e *Engine) GetAllProjectSettings() (map[string]string, error) {
-	rows, err := e.DB.Query(`SELECT key, value FROM project_settings`)
+	rows, err := e.readDB.Query(`SELECT key, value FROM project_settings`)
 	if err != nil {
 		return nil, err
 	}
@@ -384,19 +776,148 @@ func (e *Engine) GetAllProjectSettings() (map[string]string, error) {
 		}
 		settings[k] = v
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return settings, nil
+}
+
+// --- API Key Metadata (Non-Secret) & Session Key Pinning ---
+
+// APIKeyMeta holds non-secret telemetry and routing metrics for a configured API key.
+// Raw API keys MUST NEVER be stored in SQLite.
+type APIKeyMeta struct {
+	KeyID         string
+	Provider      string
+	Label         string
+	AvgTTFTMs     int64
+	ToolErrorRate float64
+	CacheHitRatio float64
+	UpdatedAt     string
+}
+
+func (e *Engine) UpsertAPIKeyMeta(m APIKeyMeta) error {
+	if e == nil || e.writeDB == nil || strings.TrimSpace(m.KeyID) == "" {
+		return nil
+	}
+	_, err := e.writeDB.Exec(`
+		INSERT INTO api_keys_meta (key_id, provider, label, avg_ttft_ms, tool_error_rate, cache_hit_ratio, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(key_id) DO UPDATE SET
+			provider = CASE WHEN excluded.provider <> '' THEN excluded.provider ELSE api_keys_meta.provider END,
+			label = CASE WHEN excluded.label <> '' THEN excluded.label ELSE api_keys_meta.label END,
+			avg_ttft_ms = excluded.avg_ttft_ms,
+			tool_error_rate = excluded.tool_error_rate,
+			cache_hit_ratio = excluded.cache_hit_ratio,
+			updated_at = CURRENT_TIMESTAMP
+	`, m.KeyID, m.Provider, m.Label, m.AvgTTFTMs, m.ToolErrorRate, m.CacheHitRatio)
+	return err
+}
+
+func (e *Engine) ListAPIKeysMeta() ([]APIKeyMeta, error) {
+	if e == nil || e.readDB == nil {
+		return nil, nil
+	}
+	rows, err := e.readDB.Query(`
+		SELECT key_id, provider, label, avg_ttft_ms, tool_error_rate, cache_hit_ratio, COALESCE(updated_at, '')
+		FROM api_keys_meta
+		ORDER BY key_id ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []APIKeyMeta
+	for rows.Next() {
+		var m APIKeyMeta
+		if err := rows.Scan(&m.KeyID, &m.Provider, &m.Label, &m.AvgTTFTMs, &m.ToolErrorRate, &m.CacheHitRatio, &m.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (e *Engine) GetPinnedKeyID() (string, error) {
+	if e == nil || e.readDB == nil || e.SessionID == "" {
+		return "", nil
+	}
+	var keyID string
+	err := e.readDB.QueryRow(`SELECT COALESCE(pinned_key_id, '') FROM conversation_threads WHERE id = ?`, e.SessionID).Scan(&keyID)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return keyID, err
+}
+
+func (e *Engine) SetPinnedKeyID(keyID string) error {
+	if e == nil || e.writeDB == nil || e.SessionID == "" {
+		return nil
+	}
+	_, err := e.writeDB.Exec(`
+		INSERT INTO conversation_threads (id, workspace, git_branch, mode, pinned_key_id, updated_at)
+		VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(id) DO UPDATE SET
+			pinned_key_id = excluded.pinned_key_id,
+			updated_at = CURRENT_TIMESTAMP
+	`, e.SessionID, e.Workspace, e.Branch, e.GetMode(), keyID)
+	return err
 }
 
 // --- Decisions ---
 
 func (e *Engine) AddDecision(topic, decision, reason string) error {
-	_, err := e.DB.Exec(`INSERT INTO decisions (session_id, topic, decision, reason) VALUES (?, ?, ?, ?)`,
-		e.SessionID, topic, decision, reason)
+	_, err := e.writeDB.Exec(`INSERT INTO decisions (session_id, git_branch, topic, decision, reason) VALUES (?, ?, ?, ?, ?)`,
+		e.SessionID, e.Branch, topic, decision, reason)
 	return err
 }
 
 func (e *Engine) GetDecisions() ([]Decision, error) {
-	rows, err := e.DB.Query(`SELECT topic, decision, reason, created_at FROM decisions ORDER BY created_at DESC`)
+	rows, err := e.readDB.Query(`SELECT id, topic, decision, reason, created_at FROM decisions ORDER BY created_at DESC, id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var decisions []Decision
+	for rows.Next() {
+		var d Decision
+		if err := rows.Scan(&d.ID, &d.Topic, &d.Decision, &d.Reason, &d.CreatedAt); err != nil {
+			return nil, err
+		}
+		decisions = append(decisions, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return decisions, nil
+}
+
+func (e *Engine) DeleteDecision(id int64) error {
+	if e == nil || e.writeDB == nil {
+		return fmt.Errorf("engine is closed")
+	}
+	res, err := e.writeDB.Exec(`DELETE FROM decisions WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// InjectDecisions returns at most limit of the most recent decisions, newest
+// first, for prompt injection.
+func (e *Engine) InjectDecisions(limit int) ([]Decision, error) {
+	rows, err := e.readDB.Query(`
+		SELECT topic, decision, reason, created_at FROM decisions
+		ORDER BY created_at DESC, rowid DESC LIMIT ?
+	`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -410,19 +931,62 @@ func (e *Engine) GetDecisions() ([]Decision, error) {
 		}
 		decisions = append(decisions, d)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return decisions, nil
 }
 
 // --- Learned Patterns ---
 
 func (e *Engine) AddPattern(patternType, description string) error {
-	_, err := e.DB.Exec(`INSERT INTO learned_patterns (pattern_type, description) VALUES (?, ?)`,
+	_, err := e.writeDB.Exec(`INSERT INTO learned_patterns (pattern_type, description) VALUES (?, ?)`,
 		patternType, description)
 	return err
 }
 
 func (e *Engine) GetPatterns() ([]Pattern, error) {
-	rows, err := e.DB.Query(`SELECT pattern_type, description, created_at FROM learned_patterns ORDER BY created_at DESC`)
+	rows, err := e.readDB.Query(`SELECT id, pattern_type, description, created_at FROM learned_patterns ORDER BY created_at DESC, id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var patterns []Pattern
+	for rows.Next() {
+		var p Pattern
+		if err := rows.Scan(&p.ID, &p.Type, &p.Description, &p.CreatedAt); err != nil {
+			return nil, err
+		}
+		patterns = append(patterns, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return patterns, nil
+}
+
+func (e *Engine) DeletePattern(id int64) error {
+	if e == nil || e.writeDB == nil {
+		return fmt.Errorf("engine is closed")
+	}
+	res, err := e.writeDB.Exec(`DELETE FROM learned_patterns WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// InjectPatterns mirrors InjectDecisions: the prompt only carries the newest
+// few patterns, while the archive stays available in full through GetPatterns.
+func (e *Engine) InjectPatterns(limit int) ([]Pattern, error) {
+	rows, err := e.readDB.Query(`
+		SELECT pattern_type, description, created_at FROM learned_patterns
+		ORDER BY created_at DESC, rowid DESC LIMIT ?
+	`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -436,6 +1000,9 @@ func (e *Engine) GetPatterns() ([]Pattern, error) {
 		}
 		patterns = append(patterns, p)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return patterns, nil
 }
 
@@ -445,8 +1012,8 @@ func (e *Engine) SetMode(mode string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.mode = mode
-	if e.SessionID != "" {
-		_, err := e.DB.Exec(`UPDATE sessions SET mode = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, mode, e.SessionID)
+	if e.SessionID != "" && e.writeDB != nil {
+		_, err := e.writeDB.Exec(`UPDATE sessions SET mode = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, mode, e.SessionID)
 		return err
 	}
 	return nil
@@ -455,9 +1022,9 @@ func (e *Engine) SetMode(mode string) error {
 func (e *Engine) GetMode() string {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	if e.SessionID != "" {
+	if e.SessionID != "" && e.readDB != nil {
 		var mode string
-		err := e.DB.QueryRow(`SELECT COALESCE(mode, 'code') FROM sessions WHERE id = ?`, e.SessionID).Scan(&mode)
+		err := e.readDB.QueryRow(`SELECT COALESCE(mode, 'code') FROM sessions WHERE id = ?`, e.SessionID).Scan(&mode)
 		if err == nil && mode != "" {
 			return mode
 		}
@@ -469,7 +1036,7 @@ func (e *Engine) GetMode() string {
 }
 
 func (e *Engine) IsWriteAllowed() bool {
-	return e.GetMode() != "plan"
+	return e.GetMode() == "code"
 }
 
 // ClassifyTask returns the recommended execution mode based on prompt prefix.
@@ -489,7 +1056,6 @@ func ClassifyTask(prompt string) string {
 	return "tether_direct"
 }
 
-
 // --- Types ---
 
 type ContextEntry struct {
@@ -500,109 +1066,316 @@ type ContextEntry struct {
 }
 
 type Decision struct {
-	Topic    string
-	Decision string
-	Reason   string
-	CreatedAt time.Time
+	ID        int64     `json:"id"`
+	Topic     string    `json:"topic"`
+	Decision  string    `json:"decision"`
+	Reason    string    `json:"reason"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 type Pattern struct {
-	Type        string
-	Description string
-	CreatedAt   time.Time
+	ID          int64     `json:"id"`
+	Type        string    `json:"type"`
+	Description string    `json:"description"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
-// --- Knowledge Base ---
+// --- Knowledge Base (.tether/cache.db) ---
 
-// IndexFile indexes a file into the knowledge base, splitting into chunks
-func (e *Engine) IndexFile(filePath string) error {
-	content, err := os.ReadFile(filePath)
-	if err != nil {
+func indexFileChunks(delStmt, insStmt *sql.Stmt, filePath, content string) error {
+	if _, err := delStmt.Exec(filePath); err != nil {
 		return err
 	}
 
-	// Remove old entries for this file
-	e.DB.Exec(`DELETE FROM kb_documents WHERE file_path = ?`, filePath)
-
-	// Split into chunks (~500 lines each for large files, or whole file if small)
-	lines := strings.Split(string(content), "\n")
-	chunkSize := 100 // lines per chunk
+	lines := strings.Split(content, "\n")
+	const chunkSize = 100
 	if len(lines) <= chunkSize {
-		// Small file - index as single chunk
-		_, err = e.DB.Exec(`INSERT INTO kb_documents (file_path, chunk_index, content) VALUES (?, 0, ?)`,
-			filePath, string(content))
+		_, err := insStmt.Exec(filePath, 0, content)
 		return err
 	}
 
-	// Large file - split into chunks
 	for i := 0; i < len(lines); i += chunkSize {
 		end := i + chunkSize
 		if end > len(lines) {
 			end = len(lines)
 		}
 		chunk := strings.Join(lines[i:end], "\n")
-		chunkIdx := i / chunkSize
-		_, err = e.DB.Exec(`INSERT INTO kb_documents (file_path, chunk_index, content) VALUES (?, ?, ?)`,
-			filePath, chunkIdx, chunk)
-		if err != nil {
+		if _, err := insStmt.Exec(filePath, i/chunkSize, chunk); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// IndexDirectory indexes all files in a directory recursively
+// IndexFile indexes an authorized workspace file into .tether/cache.db inside
+// a single transaction with prepared statements, blocking secrets, ignored paths,
+// and symlink escapes.
+func (e *Engine) IndexFile(filePath string) error {
+	dec := e.Mount().AuthorizePath(filePath, mount.OpRead, "code")
+	if !dec.Allowed {
+		return fmt.Errorf("%s", dec.Reason)
+	}
+	if dec.IsDir {
+		return fmt.Errorf("cannot index directory %q as file", dec.RelPath)
+	}
+
+	content, err := os.ReadFile(dec.CanonicalPath)
+	if err != nil {
+		return err
+	}
+
+	tx, err := e.cacheDB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	delStmt, err := tx.Prepare(`DELETE FROM kb_documents WHERE file_path = ?`)
+	if err != nil {
+		return err
+	}
+	defer delStmt.Close()
+
+	insStmt, err := tx.Prepare(`INSERT INTO kb_documents (file_path, chunk_index, content) VALUES (?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer insStmt.Close()
+
+	if err := indexFileChunks(delStmt, insStmt, filePath, string(content)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// IndexDirectory indexes authorized matching files in dirPath inside a single
+// cache.db transaction. When extensions is empty, it focuses on repository
+// Markdown/documentation files (md, mdx, rst, txt), always prioritizing *.md first.
 func (e *Engine) IndexDirectory(dirPath string, extensions []string) (int, error) {
-	count := 0
-	err := filepath.Walk(dirPath, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return nil // skip errors
+	mountEngine := e.Mount()
+	relDir, canonDir, _, rerr := mount.ResolveWithinWorkspace(dirPath, e.Workspace)
+	if rerr != nil {
+		return 0, rerr
+	}
+	if relDir != "." {
+		if d := mountEngine.AuthorizePath(dirPath, mount.OpRead, "code"); !d.Allowed {
+			return 0, fmt.Errorf("%s", d.Reason)
 		}
-		if info.IsDir() {
-			// Skip hidden dirs and common non-source dirs
-			base := filepath.Base(path)
-			if strings.HasPrefix(base, ".") || base == "node_modules" || base == "vendor" || base == "__pycache__" {
+		canonDir = dCanonOr(canonDir, dirPath)
+	}
+
+	if len(extensions) == 0 {
+		extensions = []string{"md", "mdx", "rst", "txt"}
+	}
+	extSet := make(map[string]bool, len(extensions))
+	for _, ext := range extensions {
+		clean := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(ext)), ".")
+		if clean != "" {
+			extSet[clean] = true
+		}
+	}
+
+	var files []string
+	walkErr := filepath.WalkDir(canonDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			if d.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-
-		// Check extension filter
-		if len(extensions) > 0 {
-			ext := strings.TrimPrefix(filepath.Ext(path), ".")
-			matched := false
-			for _, e := range extensions {
-				if ext == e {
-					matched = true
-					break
+		if d.IsDir() {
+			if path == canonDir {
+				return nil
+			}
+			base := d.Name()
+			if strings.HasPrefix(base, ".") || mount.IsDefaultSkipDirName(base) {
+				return filepath.SkipDir
+			}
+			if relSub, _, _, err := mount.ResolveWithinWorkspace(path, e.Workspace); err == nil && relSub != "." {
+				if mountEngine.ShouldSkipDir(relSub) {
+					return filepath.SkipDir
 				}
 			}
-			if !matched {
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		if len(extSet) > 0 {
+			ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(path)), ".")
+			if !extSet[ext] {
 				return nil
 			}
 		}
-
-		// Skip binary/large files
-		if info.Size() > 1024*1024 { // skip >1MB
+		info, ierr := d.Info()
+		if ierr != nil || info.Size() > 1024*1024 {
 			return nil
 		}
-
-		if err := e.IndexFile(path); err != nil {
-			return nil // skip individual file errors
+		if dec := mountEngine.AuthorizePath(path, mount.OpRead, "code"); !dec.Allowed || dec.IsDir {
+			return nil
 		}
-		count++
+		files = append(files, path)
 		return nil
 	})
-	return count, err
-}
-
-// SearchKB performs full-text search across indexed documents
-func (e *Engine) SearchKB(query string, limit int) ([]KBResult, error) {
-	if limit == 0 {
-		limit = 10
+	if walkErr != nil {
+		return 0, walkErr
 	}
 
-	rows, err := e.DB.Query(`
+	// Prioritize Markdown documentation (*.md / *.mdx) before other text/code files.
+	sort.Slice(files, func(i, j int) bool {
+		mi := isMarkdownPath(files[i])
+		mj := isMarkdownPath(files[j])
+		if mi != mj {
+			return mi
+		}
+		return files[i] < files[j]
+	})
+
+	tx, err := e.cacheDB.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	delStmt, err := tx.Prepare(`DELETE FROM kb_documents WHERE file_path = ?`)
+	if err != nil {
+		return 0, err
+	}
+	defer delStmt.Close()
+
+	insStmt, err := tx.Prepare(`INSERT INTO kb_documents (file_path, chunk_index, content) VALUES (?, ?, ?)`)
+	if err != nil {
+		return 0, err
+	}
+	defer insStmt.Close()
+
+	count := 0
+	for _, path := range files {
+		content, readErr := os.ReadFile(path)
+		if readErr != nil {
+			continue
+		}
+		if err := indexFileChunks(delStmt, insStmt, path, string(content)); err != nil {
+			return 0, err
+		}
+		count++
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+func dCanonOr(canon, fallback string) string {
+	if canon != "" {
+		return canon
+	}
+	return fallback
+}
+
+func isMarkdownPath(p string) bool {
+	ext := strings.ToLower(filepath.Ext(p))
+	return ext == ".md" || ext == ".mdx" || ext == ".markdown"
+}
+
+// ReconcileKB purges stale rows from kb_documents (and kb_fts via delete trigger)
+// that match isIgnored or violate current mount ignore/secret/containment rules.
+func (e *Engine) ReconcileKB(isIgnored func(relPath string) bool) (int, error) {
+	if e.cacheDB == nil {
+		return 0, nil
+	}
+	if isIgnored == nil {
+		m := e.Mount()
+		isIgnored = func(relPath string) bool {
+			return !m.AuthorizePath(relPath, mount.OpRead, "code").Allowed
+		}
+	}
+
+	rows, err := e.cacheDB.Query(`SELECT DISTINCT file_path FROM kb_documents`)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+
+	absRoot, _ := filepath.Abs(e.Workspace)
+	realRoot, rerr := mount.EvalSymlinksWithAncestor(absRoot)
+	if rerr != nil {
+		realRoot = absRoot
+	}
+
+	var toDelete []string
+	for rows.Next() {
+		var stored string
+		if err := rows.Scan(&stored); err != nil {
+			return 0, err
+		}
+		rel := stored
+		outside := false
+		if filepath.IsAbs(stored) {
+			if r, err := filepath.Rel(absRoot, stored); err == nil && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+				rel = filepath.ToSlash(r)
+			} else if r, err := filepath.Rel(realRoot, stored); err == nil && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+				rel = filepath.ToSlash(r)
+			} else {
+				outside = true
+			}
+		} else {
+			rel = filepath.ToSlash(filepath.Clean(stored))
+			if rel == ".." || strings.HasPrefix(rel, "../") {
+				outside = true
+			}
+		}
+		if outside || isIgnored(rel) {
+			toDelete = append(toDelete, stored)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+
+	if len(toDelete) == 0 {
+		return 0, nil
+	}
+
+	tx, err := e.cacheDB.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	delStmt, err := tx.Prepare(`DELETE FROM kb_documents WHERE file_path = ?`)
+	if err != nil {
+		return 0, err
+	}
+	defer delStmt.Close()
+
+	purged := 0
+	for _, p := range toDelete {
+		if _, err := delStmt.Exec(p); err != nil {
+			return purged, err
+		}
+		purged++
+	}
+	if err := tx.Commit(); err != nil {
+		return purged, err
+	}
+	return purged, nil
+}
+
+// SearchKB performs full-text search across authorized indexed documents in .tether/cache.db.
+func (e *Engine) SearchKB(query string, limit int) ([]KBResult, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	mountEngine := e.Mount()
+	_, _ = e.ReconcileKB(func(relPath string) bool {
+		return !mountEngine.AuthorizePath(relPath, mount.OpRead, "code").Allowed
+	})
+
+	rows, err := e.cacheDB.Query(`
 		SELECT d.file_path, d.chunk_index, snippet(kb_fts, 0, '>>>', '<<<', '...', 64) as snippet,
 			   rank
 		FROM kb_fts f
@@ -622,16 +1395,26 @@ func (e *Engine) SearchKB(query string, limit int) ([]KBResult, error) {
 		if err := rows.Scan(&r.FilePath, &r.ChunkIndex, &r.Snippet, &r.Score); err != nil {
 			return nil, err
 		}
+		if !mountEngine.AuthorizePath(r.FilePath, mount.OpRead, "code").Allowed {
+			continue
+		}
 		results = append(results, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return results, nil
 }
 
-// KBStatus returns stats about indexed documents
+// KBStatus returns stats about indexed documents in .tether/cache.db.
 func (e *Engine) KBStatus() (KBStats, error) {
 	var stats KBStats
-	e.DB.QueryRow(`SELECT COUNT(*) FROM kb_documents`).Scan(&stats.TotalChunks)
-	e.DB.QueryRow(`SELECT COUNT(DISTINCT file_path) FROM kb_documents`).Scan(&stats.TotalFiles)
+	if err := e.cacheDB.QueryRow(`SELECT COUNT(*) FROM kb_documents`).Scan(&stats.TotalChunks); err != nil {
+		return stats, err
+	}
+	if err := e.cacheDB.QueryRow(`SELECT COUNT(DISTINCT file_path) FROM kb_documents`).Scan(&stats.TotalFiles); err != nil {
+		return stats, err
+	}
 	return stats, nil
 }
 
@@ -650,8 +1433,8 @@ type KBStats struct {
 // --- Todo Tracking ---
 
 func (e *Engine) AddTodo(description, details string) (int64, error) {
-	result, err := e.DB.Exec(`INSERT INTO todos (session_id, description, details) VALUES (?, ?, ?)`,
-		e.SessionID, description, details)
+	result, err := e.writeDB.Exec(`INSERT INTO todos (session_id, git_branch, description, details) VALUES (?, ?, ?, ?)`,
+		e.SessionID, e.Branch, description, details)
 	if err != nil {
 		return 0, err
 	}
@@ -665,7 +1448,7 @@ func (e *Engine) ListTodos(includeCompleted bool) ([]Todo, error) {
 	}
 	query += ` ORDER BY created_at ASC`
 
-	rows, err := e.DB.Query(query, e.SessionID)
+	rows, err := e.readDB.Query(query, e.SessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -683,18 +1466,33 @@ func (e *Engine) ListTodos(includeCompleted bool) ([]Todo, error) {
 		}
 		todos = append(todos, t)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return todos, nil
 }
 
 func (e *Engine) CompleteTodo(id int) error {
-	_, err := e.DB.Exec(`UPDATE todos SET status = 'completed', completed_at = CURRENT_TIMESTAMP WHERE id = ? AND session_id = ?`,
+	res, err := e.writeDB.Exec(`UPDATE todos SET status = 'completed', completed_at = CURRENT_TIMESTAMP WHERE id = ? AND session_id = ?`,
 		id, e.SessionID)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, rerr := res.RowsAffected(); rerr == nil && n == 0 {
+		return fmt.Errorf("todo #%d not found in session %s", id, e.SessionID)
+	}
+	return nil
 }
 
 func (e *Engine) RemoveTodo(id int) error {
-	_, err := e.DB.Exec(`DELETE FROM todos WHERE id = ? AND session_id = ?`, id, e.SessionID)
-	return err
+	res, err := e.writeDB.Exec(`DELETE FROM todos WHERE id = ? AND session_id = ?`, id, e.SessionID)
+	if err != nil {
+		return err
+	}
+	if n, rerr := res.RowsAffected(); rerr == nil && n == 0 {
+		return fmt.Errorf("todo #%d not found in session %s", id, e.SessionID)
+	}
+	return nil
 }
 
 type Todo struct {
@@ -706,9 +1504,9 @@ type Todo struct {
 	CompletedAt string
 }
 
-// ExecuteSQL executes a SQL query directly against session.db and returns JSON-friendly results.
-// SELECT, PRAGMA, EXPLAIN return []map[string]interface{}.
-// DML/DDL (INSERT, UPDATE, DELETE, etc.) return map[string]interface{} with rows_affected and last_insert_id.
+// ExecuteSQL executes a SQL query directly against .tether/session.db and returns JSON-friendly results.
+// SELECT, PRAGMA, EXPLAIN route to readDB and return []map[string]interface{}.
+// DML/DDL route to writeDB and return map[string]interface{} with rows_affected and last_insert_id.
 func (e *Engine) ExecuteSQL(query string) (interface{}, error) {
 	trimmed := strings.TrimSpace(query)
 	upper := strings.ToUpper(trimmed)
@@ -723,7 +1521,7 @@ func (e *Engine) ExecuteSQL(query string) (interface{}, error) {
 	}
 
 	if strings.HasPrefix(upper, "SELECT") || strings.HasPrefix(upper, "PRAGMA") || strings.HasPrefix(upper, "EXPLAIN") {
-		rows, err := e.DB.Query(query)
+		rows, err := e.readDB.Query(query)
 		if err != nil {
 			return nil, err
 		}
@@ -755,13 +1553,16 @@ func (e *Engine) ExecuteSQL(query string) (interface{}, error) {
 			}
 			results = append(results, rowMap)
 		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
 		if results == nil {
 			results = []map[string]interface{}{}
 		}
 		return results, nil
 	}
 
-	res, err := e.DB.Exec(query)
+	res, err := e.writeDB.Exec(query)
 	if err != nil {
 		return nil, err
 	}
@@ -772,4 +1573,3 @@ func (e *Engine) ExecuteSQL(query string) (interface{}, error) {
 		"last_insert_id": lastID,
 	}, nil
 }
-

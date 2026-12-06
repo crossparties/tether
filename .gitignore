@@ -5,6 +5,7 @@ session.db
 
 # Binaries
 /tether
+/bin/
 /harness
 
 # Go
@@ -14,3 +15,13 @@ session.db
 # IDE
 .idea/
 .vscode/
+.serena/
+
+# Snapshots
+.tether/
+
+# Web UI build deps
+web/node_modules/
+web/.svelte-kit/
+web/test-results/
+web/playwright-report/

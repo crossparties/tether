@@ -6,9 +6,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/crossparties/tether/internal/ui"
 )
 
-// Install wires tether into the specified agent's configuration
+// Install wires tether into the specified agent's configuration.
+// [Deferred / Legacy Bridge]: External IDE MCP/hook installation is deferred during v0.3.0
+// native runtime phases (Phases 1-6).
 func Install(agent string) error {
 	switch agent {
 	case "agy", "antigravity":
@@ -19,8 +23,21 @@ func Install(agent string) error {
 		return installCodex()
 	case "cursor":
 		return installCursor()
+	case "windsurf":
+		return installGenericMCP(".codeium/windsurf", "mcp_config.json")
+	case "cline":
+		return installGenericMCP(".cline", "mcp_settings.json")
+	case "roo":
+		return installGenericMCP(".roo", "mcp_settings.json")
+	case "opencode":
+		return installGenericMCP(".config/opencode", "mcp.json")
+	case "all":
+		for _, a := range []string{"agy", "claude", "codex", "cursor", "windsurf", "cline", "roo", "opencode"} {
+			_ = Install(a)
+		}
+		return nil
 	default:
-		return fmt.Errorf("unsupported agent: %s (supported: agy, claude, codex, cursor)", agent)
+		return fmt.Errorf("unsupported agent: %s (supported: agy, claude, codex, cursor, windsurf, cline, roo, opencode, all)", agent)
 	}
 }
 
@@ -96,7 +113,7 @@ func installAgy() error {
 			},
 			"PreToolUse": []map[string]interface{}{
 				{
-					"matcher": "call_mcp_tool|run_command|write_to_file|replace_file_content|multi_replace_file_content|write_file|invoke_subagent|manage_task|manage_subagents|.*",
+					"matcher": "call_mcp_tool|run_command|write_to_file|replace_file_content|multi_replace_file_content|write_file|manage_task|.*",
 					"hooks": []map[string]interface{}{
 						{"command": fmt.Sprintf("%s hook PreToolUse", tetherBinary())},
 					},
@@ -122,9 +139,9 @@ func installAgy() error {
 		fmt.Fprintf(os.Stderr, "warning: could not update settings.json: %v\n", err)
 	}
 
-	fmt.Printf("  → MCP server configured: %s\n", mcpPath)
-	fmt.Printf("  → Lifecycle hooks configured: %s\n", hooksPath)
-	fmt.Printf("  → Auto-approve permissions enabled for Tether MCP\n")
+	fmt.Printf("  %s MCP server configured: %s\n", ui.Success("→"), ui.Path(mcpPath))
+	fmt.Printf("  %s Lifecycle hooks configured: %s\n", ui.Success("→"), ui.Path(hooksPath))
+	fmt.Printf("  %s Auto-approve permissions enabled for Tether MCP\n", ui.Success("→"))
 	return nil
 }
 
@@ -163,29 +180,19 @@ func configureAgyPermissions(home string) error {
 		perms["deny"] = newDeny
 	}
 
-	// 2. Add tether permissions to allow list
+	// 2. Add tether permissions to allow list (aligned with focused 10 core tools)
 	tetherTools := []string{
 		"mcp(tether/*)",
-		"mcp(tether/workspace_info)",
-		"mcp(tether/session_load)",
-		"mcp(tether/session_save)",
-		"mcp(tether/session_done)",
-		"mcp(tether/setting_set)",
-		"mcp(tether/decision_add)",
-		"mcp(tether/pattern_add)",
-		"mcp(tether/mode_set)",
-		"mcp(tether/mode_get)",
-		"mcp(tether/kb_index)",
+		"mcp(tether/read_file)",
+		"mcp(tether/write_file)",
+		"mcp(tether/edit_file)",
+		"mcp(tether/glob)",
+		"mcp(tether/grep)",
+		"mcp(tether/run_command)",
 		"mcp(tether/kb_search)",
-		"mcp(tether/kb_status)",
-		"mcp(tether/todo_add)",
-		"mcp(tether/todo_list)",
-		"mcp(tether/todo_complete)",
-		"mcp(tether/todo_remove)",
-		"mcp(tether/task_classify)",
-		"mcp(tether/files_modified)",
-		"mcp(tether/subagent_spawn_rules)",
-		"mcp(tether/sql_query)",
+		"mcp(tether/todo_manage)",
+		"mcp(tether/mode_set)",
+		"mcp(tether/decision_add)",
 	}
 
 	allowMap := make(map[string]bool)
@@ -256,45 +263,26 @@ func installClaude() error {
 		return fmt.Errorf("write hooks.json: %w", err)
 	}
 
-	fmt.Printf("  → MCP server configured: %s\n", mcpPath)
-	fmt.Printf("  → Lifecycle hooks configured: %s\n", hooksPath)
+	fmt.Printf("  %s MCP server configured: %s\n", ui.Success("→"), ui.Path(mcpPath))
+	fmt.Printf("  %s Lifecycle hooks configured: %s\n", ui.Success("→"), ui.Path(hooksPath))
 	return nil
 }
 
-// --- Codex ---
+// --- Generic MCP Config Installer (Codex, Cursor, Windsurf, Cline, Roo, OpenCode) ---
 
 func installCodex() error {
-	home, _ := os.UserHomeDir()
-	configDir := filepath.Join(home, ".codex")
-	if err := os.MkdirAll(configDir, 0755); err != nil {
-		return fmt.Errorf("mkdir .codex: %w", err)
-	}
-
-	mcpConfig := map[string]interface{}{
-		"mcpServers": map[string]interface{}{
-			"tether": map[string]interface{}{
-				"command": tetherBinary(),
-				"args":    []string{"mcp"},
-			},
-		},
-	}
-
-	mcpPath := filepath.Join(configDir, "mcp_config.json")
-	if err := writeJSON(mcpPath, mcpConfig); err != nil {
-		return fmt.Errorf("write mcp_config.json: %w", err)
-	}
-
-	fmt.Printf("  → MCP server configured: %s\n", mcpPath)
-	return nil
+	return installGenericMCP(".codex", "mcp_config.json")
 }
 
-// --- Cursor ---
-
 func installCursor() error {
+	return installGenericMCP(".cursor", "mcp.json")
+}
+
+func installGenericMCP(relDir, fileName string) error {
 	home, _ := os.UserHomeDir()
-	configDir := filepath.Join(home, ".cursor")
+	configDir := filepath.Join(home, relDir)
 	if err := os.MkdirAll(configDir, 0755); err != nil {
-		return fmt.Errorf("mkdir .cursor: %w", err)
+		return fmt.Errorf("mkdir %s: %w", relDir, err)
 	}
 
 	mcpConfig := map[string]interface{}{
@@ -306,12 +294,12 @@ func installCursor() error {
 		},
 	}
 
-	mcpPath := filepath.Join(configDir, "mcp.json")
+	mcpPath := filepath.Join(configDir, fileName)
 	if err := writeJSON(mcpPath, mcpConfig); err != nil {
-		return fmt.Errorf("write mcp.json: %w", err)
+		return fmt.Errorf("write %s: %w", fileName, err)
 	}
 
-	fmt.Printf("  → MCP server configured: %s\n", mcpPath)
+	fmt.Printf("  %s MCP server configured: %s\n", ui.Success("→"), ui.Path(mcpPath))
 	return nil
 }
 
