@@ -58,7 +58,7 @@ func Main() {
 		cmdRun(append([]string{"--tui"}, os.Args[2:]...))
 	case "run", "agent", "chat":
 		cmdRun(os.Args[2:])
-	case "version":
+	case "version", "--version", "-v", "-version":
 		fmt.Printf("tether v%s\n", ui.Bold(version))
 	case "help", "--help", "-h":
 		printUsage()

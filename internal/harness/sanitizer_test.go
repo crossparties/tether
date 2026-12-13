@@ -144,3 +144,77 @@ func TestSanitizeMessagesDuplicateNonEmptyToolCallIDsFIFO(t *testing.T) {
 		t.Fatalf("FIFO 1-to-1 pairing broken: tool[0]=%q (want %q), tool[1]=%q (want %q)", out[3].ToolCallID, id0, out[4].ToolCallID, id1)
 	}
 }
+
+func TestSanitizeMessagesDropsOrphanedAndUnmatchedToolMessages(t *testing.T) {
+	// Reproduces exact production corruption where an interleaved/reloaded transcript
+	// contains role="tool" messages without an immediately preceding assistant(tool_calls),
+	// plus unmatched and duplicate tool_call_id replies.
+	input := []chatMessage{
+		{Role: "system", Content: "sys"},
+		{Role: "tool", ToolCallID: "orphan_at_start", Content: "stray leading tool"},
+		{Role: "user", Content: "check version"},
+		{
+			Role: "assistant",
+			ToolCalls: []toolCall{
+				{ID: "call_outer", Type: "function", Function: functionCall{Name: "run_command", Arguments: `{"command":"tether --version"}`}},
+			},
+		},
+		// Interleaved inner turn before call_outer's tool result arrived:
+		{Role: "user", Content: "--version"},
+		{Role: "assistant", Content: "Need approval first."},
+		// Stray delayed tool result for call_outer arriving after an assistant WITHOUT tool_calls!
+		{Role: "tool", ToolCallID: "call_outer", Content: "delayed tool output"},
+		{Role: "assistant", Content: "Final answer."},
+		// Valid tool_calls followed by valid reply + duplicate reply + unknown tool_call_id:
+		{Role: "user", Content: "next step"},
+		{
+			Role: "assistant",
+			ToolCalls: []toolCall{
+				{ID: "call_ok", Type: "function", Function: functionCall{Name: "read_file", Arguments: `{"path":"a.go"}`}},
+			},
+		},
+		{Role: "tool", ToolCallID: "call_ok", Content: "valid reply"},
+		{Role: "tool", ToolCallID: "call_ok", Content: "duplicate reply"},
+		{Role: "tool", ToolCallID: "call_unknown", Content: "unmatched reply"},
+	}
+
+	got := SanitizeMessages(input, SanitizeOptions{TargetProvider: "deepseek"})
+
+	// Verify strict protocol invariant: EVERY role="tool" must immediately follow
+	// either an assistant with matching ToolCalls or another valid tool in that same group,
+	// with no unmatched or duplicate tool_call_ids.
+	var activeExpected map[string]bool
+	var activeSeen map[string]bool
+	for i, m := range got {
+		switch {
+		case m.Role == "assistant" && len(m.ToolCalls) > 0:
+			activeExpected = make(map[string]bool, len(m.ToolCalls))
+			activeSeen = make(map[string]bool, len(m.ToolCalls))
+			for _, tc := range m.ToolCalls {
+				activeExpected[tc.ID] = true
+			}
+		case m.Role == "tool":
+			if activeExpected == nil || !activeExpected[m.ToolCallID] {
+				t.Fatalf("message[%d] is an illegal orphan/unmatched tool message (id=%q): %+v", i, m.ToolCallID, got)
+			}
+			if activeSeen[m.ToolCallID] {
+				t.Fatalf("message[%d] is a duplicate tool response (id=%q): %+v", i, m.ToolCallID, got)
+			}
+			activeSeen[m.ToolCallID] = true
+		default:
+			for id := range activeExpected {
+				if !activeSeen[id] {
+					t.Fatalf("missing tool response for %q before message[%d]: %+v", id, i, got)
+				}
+			}
+			activeExpected = nil
+			activeSeen = nil
+		}
+	}
+
+	// Idempotency check.
+	pass2 := SanitizeMessages(got, SanitizeOptions{TargetProvider: "deepseek"})
+	if !reflect.DeepEqual(got, pass2) {
+		t.Fatalf("SanitizeMessages not idempotent!\npass1=%+v\npass2=%+v", got, pass2)
+	}
+}
