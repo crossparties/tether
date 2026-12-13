@@ -50,6 +50,101 @@ async function startMockAIServer(): Promise<{ url: string; close: () => Promise<
       const turnToolCount = msgs.slice(lastUserIdx + 1).filter((m) => m.role === 'tool').length;
       const lastUserText = lastUserIdx >= 0 ? String(msgs[lastUserIdx]?.content ?? '') : '';
 
+      // Live activity + active prompt flow
+      if (lastUserText.includes('LIVE_ACTIVITY_FLOW')) {
+        if (turnToolCount === 0) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    role: 'assistant',
+                    content: '',
+                    tool_calls: [
+                      {
+                        id: 'tc_live_read_1',
+                        type: 'function',
+                        function: {
+                          name: 'read_file',
+                          arguments: JSON.stringify({ path: 'config.txt' }),
+                        },
+                      },
+                    ],
+                  },
+                  finish_reason: 'tool_calls',
+                },
+              ],
+              usage: { prompt_tokens: 70, completion_tokens: 12 },
+            })
+          );
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 900));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: { role: 'assistant', content: 'LIVE_ACTIVITY_FINISHED_OK' },
+                finish_reason: 'stop',
+              },
+            ],
+            usage: { prompt_tokens: 85, completion_tokens: 10 },
+          })
+        );
+        return;
+      }
+
+      // Non-blocking stuck_detection soft pause + one-click "Lanjutkan" recovery flow
+      if (lastUserText.includes('STUCK_PAUSE_FLOW')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: '',
+                  tool_calls: [
+                    {
+                      id: `tc_stuck_${turnToolCount + 1}`,
+                      type: 'function',
+                      function: {
+                        name: 'read_file',
+                        arguments: JSON.stringify({ path: 'config.txt' }),
+                      },
+                    },
+                  ],
+                },
+                finish_reason: 'tool_calls',
+              },
+            ],
+            usage: { prompt_tokens: 90, completion_tokens: 12 },
+          })
+        );
+        return;
+      }
+
+      if (
+        lastUserText.toLowerCase().includes('continue') &&
+        lastUserText.includes('Previous turn paused because you repeated')
+      ) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: { role: 'assistant', content: 'STUCK_RECOVERED_OK' },
+                finish_reason: 'stop',
+              },
+            ],
+            usage: { prompt_tokens: 110, completion_tokens: 10 },
+          })
+        );
+        return;
+      }
+
       // Slow turn flow for Queue Follow-Up & Stop testing
       if (lastUserText.includes('SLOW_QUEUE_FLOW')) {
         await new Promise((r) => setTimeout(r, 900));
@@ -505,7 +600,8 @@ test.describe('Tether Web UI End-to-End (Firefox)', () => {
 
       // Verify streamed GFM table and code block + Guarded ApprovalCard (Approve Once & Allow Folder shown)
       await expect(page.locator('.md-body table')).toBeVisible({ timeout: 15_000 });
-      await expect(page.getByText('write_file')).toBeVisible();
+      await expect(page.getByText('write_file', { exact: true })).toBeVisible();
+      await expect(page.locator('.live-act')).toContainText('Awaiting approval: write_file config.txt');
       await expect(page.getByRole('button', { name: /Allow Folder/i })).toBeVisible();
       await page.getByRole('button', { name: /Approve Once/i }).click();
 
@@ -680,6 +776,45 @@ test.describe('Tether Web UI End-to-End (Firefox)', () => {
       await expect(page.getByText('SLOW_TURN_FINISHED_OK')).toBeVisible({ timeout: 10_000 });
       await sel.selectOption(emptyId);
       await expect(page.getByText('SLOW_TURN_FINISHED_OK')).toHaveCount(0);
+
+      guards.assertClean();
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('F08: Live Active Prompt + Action Telemetry and Non-Blocking Loop Pause + Resume', async ({ page }) => {
+    const env = await startTetherTestEnv({ preseedKey: true });
+    const guards = attachRuntimeGuards(page);
+    try {
+      await page.goto(env.bootstrapUrl, { waitUntil: 'networkidle' });
+      await expect(page).toHaveTitle('Tether v0.4.0');
+
+      const composer = page.getByLabel('Message Tether');
+
+      // 1. Live active prompt + real action status replaces hardcoded "Agent is working"
+      await composer.fill('LIVE_ACTIVITY_FLOW');
+      await page.getByRole('button', { name: 'Send', exact: true }).click();
+      const liveStatus = page.locator('.live-status');
+      await expect(liveStatus).toBeVisible({ timeout: 5_000 });
+      await expect(liveStatus).toContainText('LIVE_ACTIVITY_FLOW');
+      await expect(page.getByText('Agent is working')).toHaveCount(0);
+      await expect(page.getByText('LIVE_ACTIVITY_FINISHED_OK')).toBeVisible({ timeout: 15_000 });
+
+      // 2. Repeating loop triggers non-blocking yellow Paused card (not hard Error) + one-click Lanjutkan
+      await composer.fill('STUCK_PAUSE_FLOW');
+      await page.getByRole('button', { name: 'Send', exact: true }).click();
+      const pausedCard = page.locator('.msg-paused');
+      await expect(pausedCard).toBeVisible({ timeout: 15_000 });
+      await expect(pausedCard).toContainText('Paused');
+      await expect(pausedCard).toContainText('read_file');
+      await expect(pausedCard).toContainText('3×');
+      await expect(page.locator('.msg-err')).toHaveCount(0);
+      await assertNoAxeViolations(page, 'Paused Loop Recovery Card (Mocha)');
+
+      // 3. Clicking "Lanjutkan" delivers corrective tail notice and recovers cleanly
+      await pausedCard.getByRole('button', { name: 'Lanjutkan', exact: true }).click();
+      await expect(page.getByText('STUCK_RECOVERED_OK')).toBeVisible({ timeout: 15_000 });
 
       guards.assertClean();
     } finally {
