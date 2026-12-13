@@ -44,9 +44,16 @@
     return app.pendingApprovals.filter((p) => (p.actor_id || 'main') === f);
   });
 
-  const anyNonDestructive = $derived(
-    filteredApprovals.some((item) => !(item.tool === 'run_command' && isDestructiveCommandText(item.command)))
+  function isDestructiveItem(item: PendingApproval): boolean {
+    return item.tool === 'run_command' && isDestructiveCommandText(item.command);
+  }
+
+  const safeFilteredApprovals = $derived(
+    filteredApprovals.filter((item) => !isDestructiveItem(item))
   );
+
+  const anyNonDestructive = $derived(safeFilteredApprovals.length > 0);
+  const destructiveFilteredCount = $derived(filteredApprovals.length - safeFilteredApprovals.length);
 
   function close() {
     app.approvalHubOpen = false;
@@ -71,14 +78,15 @@
 
   async function decideFiltered(verdict: 'once' | 'folder' | 'session' | 'reject') {
     if (busy || filteredApprovals.length === 0) return;
+    // BUG-6: Never auto-approve destructive shell commands in a batch action; require individual review.
+    const targets = verdict === 'reject' ? filteredApprovals : safeFilteredApprovals;
+    if (targets.length === 0) return;
     busy = true;
     try {
-      const f = app.approvalHubFilter;
-      if (!f || f === 'all') {
-        await app.submitBatchApprovals(verdict, { all: true, reason: verdict === 'reject' ? batchReason : '' });
-      } else {
-        await app.submitBatchApprovals(verdict, { actorId: f, reason: verdict === 'reject' ? batchReason : '' });
-      }
+      await app.submitBatchApprovals(verdict, {
+        ids: targets.map((t) => t.id),
+        reason: verdict === 'reject' ? batchReason : '',
+      });
       batchReason = '';
     } catch (ex) {
       app.notify(ex instanceof Error ? ex.message : 'Batch approval failed', 'error');
@@ -181,14 +189,19 @@
 
     {#if filteredApprovals.length > 0}
       <div class="batch-bar">
-        <button type="button" class="btn btn-sm btn-success" disabled={busy} onclick={() => decideFiltered('once')}>
-          <Icon name="check" size={14} />
-          <span>Approve All Once ({filteredApprovals.length})</span>
-        </button>
+        {#if safeFilteredApprovals.length > 0}
+          <button type="button" class="btn btn-sm btn-success" disabled={busy} onclick={() => decideFiltered('once')}>
+            <Icon name="check" size={14} />
+            <span>Approve Safe Once ({safeFilteredApprovals.length})</span>
+          </button>
+        {/if}
         {#if anyNonDestructive}
           <button type="button" class="btn btn-sm btn-crew" disabled={busy} onclick={() => decideFiltered('folder')}>
-            Allow All Folders / Prefixes
+            Allow Safe Folders / Prefixes
           </button>
+        {/if}
+        {#if destructiveFilteredCount > 0}
+          <span class="pill pill-danger">{destructiveFilteredCount} destructive require individual review</span>
         {/if}
         <input
           class="input batch-reason"
@@ -258,7 +271,9 @@
       {:else}
         <div class="crew-grid">
           {#each app.crews as c (c.id)}
-            {@const waitingCount = app.pendingApprovals.filter((p) => p.actor_id === c.id).length}
+            {@const crewPending = app.pendingApprovals.filter((p) => p.actor_id === c.id)}
+            {@const waitingCount = crewPending.length}
+            {@const safeCrewIds = crewPending.filter((p) => !isDestructiveItem(p)).map((p) => p.id)}
             <div class="crew-card card">
               <div class="crew-card-head">
                 <span class="pill pill-crew">Crew [{c.name}]</span>
@@ -282,14 +297,14 @@
                 <button type="button" class="btn btn-sm btn-primary" onclick={() => inspectCrew(c)}>
                   Open Transcript
                 </button>
-                {#if waitingCount > 0}
+                {#if safeCrewIds.length > 0}
                   <button
                     type="button"
                     class="btn btn-sm btn-success"
                     disabled={busy}
-                    onclick={() => app.submitBatchApprovals('once', { actorId: c.id })}
+                    onclick={() => app.submitBatchApprovals('once', { ids: safeCrewIds })}
                   >
-                    Approve Crew ({waitingCount})
+                    Approve Crew Safe ({safeCrewIds.length})
                   </button>
                 {/if}
                 {#if c.lease_files && c.lease_files.length > 0 && c.status === 'active'}

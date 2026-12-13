@@ -1,4 +1,11 @@
-import { ApiError, apiFetch, setCsrfToken } from './api';
+import {
+  ApiError,
+  apiFetch,
+  getActiveWorkspaceId,
+  setActiveWorkspace,
+  setCsrfToken,
+  withWorkspaceQuery,
+} from './api';
 import { extractClarificationQuestions } from './markdown';
 import type {
   AccessMode,
@@ -12,6 +19,7 @@ import type {
   GovernanceMode,
   LeaseInfo,
   MountsListResponse,
+  PauseMeta,
   PendingApproval,
   ProjectInfo,
   SettingsResponse,
@@ -20,9 +28,12 @@ import type {
   ThemeMode,
   TodoItem,
   TokensResponse,
+  TurnActivity,
   UsageMetrics,
+  WarmWorkspaceSummary,
   WaterfallTurnSample,
   WorkbenchTab,
+  WorkspacesListResponse,
 } from './types';
 
 function parseEventToTimeline(ev: ConversationEvent): ChatTimelineItem | null {
@@ -108,6 +119,8 @@ class TetherStore {
   toast = $state<{ id: number; kind: 'info' | 'success' | 'warn' | 'error'; text: string } | null>(null);
 
   session = $state<AuthSession | null>(null);
+  workspaceId = $state(getActiveWorkspaceId());
+  warmWorkspaces = $state<WarmWorkspaceSummary[]>([]);
   project = $state<ProjectInfo | null>(null);
   setupStatus = $state<SetupStatusResponse | null>(null);
   mode = $state<GovernanceMode>('code');
@@ -118,6 +131,9 @@ class TetherStore {
   timeline = $state<ChatTimelineItem[]>([]);
   turnActive = $state(false);
   activeTurnId = $state('');
+  activePrompt = $state('');
+  turnActivity = $state<TurnActivity | null>(null);
+  stallWarning = $state<string | null>(null);
   queuedPrompts = $state<Array<{ threadId: string; prompt: string }>>([]);
   pendingApprovals = $state<PendingApproval[]>([]);
 
@@ -126,6 +142,7 @@ class TetherStore {
   crews = $state<CrewSession[]>([]);
   leases = $state<LeaseInfo[]>([]);
   crewStreams = $state<Record<string, { content: string; reasoning: string }>>({});
+  crewActivity = $state<Record<string, TurnActivity>>({});
 
   // /btw Side-Chat
   btwHistory = $state<Array<{ id: string; question: string; answer: string; usage?: UsageMetrics; error?: string }>>([]);
@@ -151,6 +168,8 @@ class TetherStore {
   private finishingTurn = false;
   private conflictRetryCount = 0;
   private toastSeq = 0;
+  private undoInFlight = false;
+  private queuesByWorkspace: Record<string, Array<{ threadId: string; prompt: string }>> = {};
   private timelineSeq = 0;
   private abortedByUser = false;
   private prevMainCalls = 0;
@@ -226,12 +245,16 @@ class TetherStore {
       const sess = await apiFetch<AuthSession>('/api/v1/auth/session');
       setCsrfToken(sess.csrf_token);
       this.session = sess;
+      if (sess.workspace_id) {
+        this.workspaceId = sess.workspace_id;
+        setActiveWorkspace(sess.workspace_id, sess.workspace);
+      }
       this.authenticated = true;
       this.authRequired = false;
       if (sess.mode) this.mode = sess.mode;
       if (sess.thread_id) this.activeThreadId = sess.thread_id;
 
-      await this.refreshAll(true);
+      await Promise.all([this.refreshAll(true), this.refreshWorkspaces()]);
       this.connectSSE();
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -272,6 +295,11 @@ class TetherStore {
       }
       if (typeof proj.active_turn_id === 'string' && this.dispatchingCount === 0 && !this.finishingTurn) {
         this.activeTurnId = proj.active_turn_id;
+      }
+      if (this.dispatchingCount === 0 && !this.finishingTurn) {
+        this.activePrompt = proj.turn_active ? (proj.active_prompt ?? '') : '';
+        this.turnActivity = proj.turn_active ? (proj.turn_activity ?? null) : null;
+        if (!proj.turn_active) this.stallWarning = null;
       }
       if (Array.isArray(proj.pending_approvals)) {
         this.pendingApprovals = proj.pending_approvals;
@@ -436,7 +464,7 @@ class TetherStore {
     if (items.length === 0 && this.timeline.length > 0) return;
     const persistedIds = new Set(items.map((m) => m.id));
     const localOnly = this.timeline.filter(
-      (m) => !persistedIds.has(m.id) && (m.kind === 'notice' || m.kind === 'error')
+      (m) => !persistedIds.has(m.id) && (m.kind === 'notice' || m.kind === 'error' || m.kind === 'paused')
     );
     this.timeline = localOnly.length > 0 ? [...items, ...localOnly] : items;
   }
@@ -484,6 +512,15 @@ class TetherStore {
     }
   }
 
+  async refreshWorkspaces() {
+    try {
+      const res = await apiFetch<WorkspacesListResponse>('/api/v1/workspaces');
+      this.warmWorkspaces = res.workspaces ?? [];
+    } catch {
+      // Non-fatal: older servers or unauthenticated states ignore workspace list.
+    }
+  }
+
   async switchMode(next: GovernanceMode) {
     try {
       await apiFetch('/api/v1/settings', {
@@ -492,20 +529,33 @@ class TetherStore {
       });
       this.mode = next;
       if (this.project) this.project = { ...this.project, mode: next };
-      this.notify(`Switched to [${next.toUpperCase()}] mode`, 'info');
+      if (this.turnActive && next !== 'code') {
+        this.notify(
+          `Switched to [${next.toUpperCase()}] — active step will finish; click Stop to halt now.`,
+          'warn'
+        );
+      } else {
+        this.notify(`Switched to [${next.toUpperCase()}] mode`, 'info');
+      }
     } catch (err) {
       this.notify(err instanceof Error ? err.message : 'Failed to switch mode', 'error');
     }
   }
 
   async undoLastTurn() {
-    await this.refreshDiffs();
-    const latest = this.diffs?.turns?.[0]?.turn;
-    if (!latest) {
-      this.notify('Nothing to undo — no file changes captured yet.', 'info');
+    if (this.undoInFlight) return;
+    if (this.turnActive) {
+      this.notify('Finish or stop the active turn before undoing.', 'warn');
       return;
     }
+    this.undoInFlight = true;
     try {
+      await this.refreshDiffs();
+      const latest = this.diffs?.turns?.[0]?.turn;
+      if (!latest) {
+        this.notify('Nothing to undo — no file changes captured yet.', 'info');
+        return;
+      }
       await apiFetch('/api/v1/diffs/undo-turn', {
         method: 'POST',
         body: JSON.stringify({ turn: latest, force: false }),
@@ -517,10 +567,12 @@ class TetherStore {
         this.activeView = 'chat';
         this.drawerOpen = true;
         this.workbenchTab = 'diffs';
-        this.notify('External edits detected — inspect conflict in Changes before forcing Undo.', 'warn');
+        this.notify(err.message || 'Undo blocked by conflict — inspect Changes first.', 'warn');
         return;
       }
       this.notify(err instanceof Error ? err.message : 'Undo failed', 'error');
+    } finally {
+      this.undoInFlight = false;
     }
   }
 
@@ -625,10 +677,39 @@ class TetherStore {
     } finally {
       this.turnActive = false;
       this.activeTurnId = '';
+      this.activePrompt = '';
+      this.turnActivity = null;
+      this.stallWarning = null;
       this.finishingTurn = false;
     }
     if (flushQueue) {
       await this.flushNextQueuedPrompt();
+    }
+  }
+
+  private evaluateStallWarning() {
+    if (!this.turnActive) {
+      this.stallWarning = null;
+      return;
+    }
+    const act = this.turnActivity;
+    const phase = act?.phase ?? 'calling_llm';
+    if (phase === 'awaiting_approval' || this.pendingApprovals.length > 0 || phase === 'waiting_key') {
+      this.stallWarning = null;
+      return;
+    }
+    const lastMs = act?.last_activity_at || act?.started_at || 0;
+    if (!lastMs) {
+      this.stallWarning = null;
+      return;
+    }
+    const silentSec = Math.floor((Date.now() - lastMs) / 1000);
+    const thresholdSec = phase === 'executing_tool' || phase === 'waiting_crew' ? 25 : 20;
+    if (silentSec >= thresholdSec) {
+      const actionDesc = act?.detail || phase;
+      this.stallWarning = `Belum ada aktivitas selama ${silentSec}s (${actionDesc}) — masih menunggu, atau klik Stop untuk membatalkan.`;
+    } else {
+      this.stallWarning = null;
     }
   }
 
@@ -644,10 +725,23 @@ class TetherStore {
         const res = await apiFetch<{
           turn_active: boolean;
           active_turn_id: string;
+          active_prompt?: string;
+          turn_activity?: TurnActivity | null;
           pending_approvals: PendingApproval[];
         }>('/api/v1/chat/approvals');
         if (Array.isArray(res.pending_approvals)) {
           this.pendingApprovals = res.pending_approvals;
+        }
+        if (res.turn_active) {
+          if (res.active_prompt) this.activePrompt = res.active_prompt;
+          if (res.turn_activity) {
+            const incomingLast = res.turn_activity.last_activity_at ?? 0;
+            const currentLast = this.turnActivity?.last_activity_at ?? 0;
+            if (!this.turnActivity || incomingLast >= currentLast) {
+              this.turnActivity = res.turn_activity;
+            }
+          }
+          this.evaluateStallWarning();
         }
         if (!res.turn_active && this.dispatchingCount === 0 && !this.finishingTurn && this.turnActive) {
           // Backend turn already finished (e.g. SSE dropped or event was missed); reconcile cleanly
@@ -655,7 +749,7 @@ class TetherStore {
           await this.finishActiveTurn(this.activeThreadId, true);
         }
       } catch {
-        // Ignore transient network errors during poll
+        this.evaluateStallWarning();
       }
     }, 2000);
   }
@@ -681,6 +775,15 @@ class TetherStore {
       },
     ];
     this.turnActive = true;
+    this.activePrompt = prompt.replace(/\s+/g, ' ').trim();
+    const nowMs = Date.now();
+    this.turnActivity = {
+      phase: 'calling_llm',
+      detail: `Waiting for ${this.project?.model || 'model'}…`,
+      started_at: nowMs,
+      last_activity_at: nowMs,
+    };
+    this.stallWarning = null;
     this.startTurnWatchdog();
     this.dispatchingCount++;
     try {
@@ -714,6 +817,9 @@ class TetherStore {
         return;
       }
       this.turnActive = false;
+      this.activePrompt = '';
+      this.turnActivity = null;
+      this.stallWarning = null;
       this.stopTurnWatchdog();
       this.timeline = [
         ...this.timeline,
@@ -770,6 +876,9 @@ class TetherStore {
     } finally {
       this.turnActive = false;
       this.activeTurnId = '';
+      this.activePrompt = '';
+      this.turnActivity = null;
+      this.stallWarning = null;
       this.finishingTurn = false;
       this.pendingApprovals = [];
       this.stopTurnWatchdog();
@@ -805,12 +914,17 @@ class TetherStore {
     const res = await apiFetch<{
       turn_active: boolean;
       active_turn_id: string;
+      active_prompt?: string;
+      turn_activity?: TurnActivity | null;
       pending_approvals: PendingApproval[];
     }>('/api/v1/chat/approvals').catch(() => null);
     if (res) {
       if (forceTurnSync || (this.dispatchingCount === 0 && !this.finishingTurn)) {
         this.turnActive = res.turn_active;
         this.activeTurnId = res.active_turn_id ?? '';
+        this.activePrompt = res.turn_active ? (res.active_prompt ?? '') : '';
+        this.turnActivity = res.turn_active ? (res.turn_activity ?? null) : null;
+        if (!res.turn_active) this.stallWarning = null;
       }
       this.pendingApprovals = res.pending_approvals ?? [];
     }
@@ -925,31 +1039,53 @@ class TetherStore {
   }
 
   async openProject(path: string, init: boolean) {
-    const proj = await apiFetch<ProjectInfo>('/api/v1/project/open', {
+    // C5: Preserve current workspace's queued prompts before switching.
+    if (this.workspaceId) {
+      this.queuesByWorkspace[this.workspaceId] = [...this.queuedPrompts];
+    }
+
+    const opened = await apiFetch<{
+      workspace_id: string;
+      workspace: WarmWorkspaceSummary;
+      workspaces?: WarmWorkspaceSummary[];
+    }>('/api/v1/workspaces/open', {
       method: 'POST',
-      body: JSON.stringify({ path, init }),
+      body: JSON.stringify({ path, init, set_default: false }),
     });
+
+    this.workspaceId = opened.workspace_id;
+    setActiveWorkspace(opened.workspace_id, opened.workspace?.workspace ?? path);
+    if (opened.workspaces) {
+      this.warmWorkspaces = opened.workspaces;
+    }
+
+    const proj = await apiFetch<ProjectInfo>('/api/v1/project');
     this.stopTurnWatchdog();
     this.project = proj;
     this.mode = proj.mode;
     this.timeline = [];
-    this.queuedPrompts = [];
-    this.pendingApprovals = [];
+    this.queuedPrompts = this.queuesByWorkspace[this.workspaceId] ?? [];
+    this.pendingApprovals = proj.pending_approvals ?? [];
     this.btwHistory = [];
     this.btwUsage = null;
     this.crewStreams = {};
+    this.crewActivity = {};
     this.chatSubTab = 'main';
-    this.turnActive = false;
-    this.activeTurnId = '';
+    this.turnActive = Boolean(proj.turn_active);
+    this.activeTurnId = proj.active_turn_id ?? '';
+    this.activePrompt = proj.turn_active ? (proj.active_prompt ?? '') : '';
+    this.turnActivity = proj.turn_active ? (proj.turn_activity ?? null) : null;
+    this.stallWarning = null;
     this.finishingTurn = false;
     this.waterfall = [];
     this.prevMainCalls = 0;
     this.prevMainCached = 0;
     this.prevMainMiss = 0;
     this.prevMainCompletion = 0;
-    await this.refreshAll();
+    this.connectSSE();
+    await Promise.all([this.refreshAll(), this.refreshWorkspaces()]);
     this.diffsVersion++;
-    this.notify(`Opened workspace ${proj.workspace}`, 'success');
+    this.notify(`Focused workspace ${proj.workspace}`, 'success');
   }
 
   connectSSE() {
@@ -957,8 +1093,14 @@ class TetherStore {
       this.es.close();
       this.es = null;
     }
-    const es = new EventSource('/api/v1/events');
+    const es = new EventSource(withWorkspaceQuery('/api/v1/events', this.workspaceId));
     this.es = es;
+    const matchesWS = (d: { workspace_id?: string } | null): boolean =>
+      !d?.workspace_id || !this.workspaceId || d.workspace_id === this.workspaceId;
+
+    es.addEventListener('workspaces.updated', () => {
+      void this.refreshWorkspaces();
+    });
 
     es.addEventListener('connected', async (ev) => {
       this.sseConnected = true;
@@ -966,6 +1108,8 @@ class TetherStore {
       const d = safeJSON<{
         turn_active?: boolean;
         active_turn_id?: string;
+        active_prompt?: string;
+        turn_activity?: TurnActivity | null;
         pending_approvals?: PendingApproval[];
       }>(ev.data);
       if (d) {
@@ -979,6 +1123,11 @@ class TetherStore {
         }
         if (typeof d.active_turn_id === 'string' && this.dispatchingCount === 0 && !this.finishingTurn) {
           this.activeTurnId = d.active_turn_id;
+        }
+        if (this.dispatchingCount === 0 && !this.finishingTurn) {
+          this.activePrompt = d.turn_active ? (d.active_prompt ?? '') : '';
+          this.turnActivity = d.turn_active ? (d.turn_activity ?? null) : null;
+          if (!d.turn_active) this.stallWarning = null;
         }
         if (Array.isArray(d.pending_approvals)) {
           this.pendingApprovals = d.pending_approvals;
@@ -995,10 +1144,23 @@ class TetherStore {
     };
 
     es.addEventListener('chat.delta', (ev) => {
-      const d = safeJSON<{ thread_id?: string; turn_id?: string; kind?: string; text?: string }>(ev.data);
-      if (!d) return;
+      const d = safeJSON<{ workspace_id?: string; thread_id?: string; turn_id?: string; kind?: string; text?: string }>(ev.data);
+      if (!d || !matchesWS(d)) return;
       if (d.thread_id && this.activeThreadId && d.thread_id !== this.activeThreadId) return;
       if (d.turn_id && this.activeTurnId && d.turn_id !== this.activeTurnId) return;
+      if (d.kind === 'content' || d.kind === 'reasoning') {
+        const nowMs = Date.now();
+        const detail = d.kind === 'reasoning' ? 'Thinking…' : 'Writing response…';
+        this.turnActivity = {
+          phase: 'streaming',
+          detail,
+          started_at: this.turnActivity?.phase === 'streaming' ? (this.turnActivity.started_at ?? nowMs) : nowMs,
+          last_activity_at: nowMs,
+          turn_id: d.turn_id || this.activeTurnId,
+          active_prompt: this.activePrompt,
+        };
+        this.stallWarning = null;
+      }
       const tid = d.turn_id || this.activeTurnId || 'live';
       const streamId = `stream-${tid}`;
       const existingIdx = this.timeline.findIndex((m) => m.id === streamId);
@@ -1039,7 +1201,8 @@ class TetherStore {
     });
 
     es.addEventListener('chat.done', async (ev) => {
-      const d = safeJSON<{ thread_id?: string; turn_id?: string; reply?: string }>(ev.data);
+      const d = safeJSON<{ workspace_id?: string; thread_id?: string; turn_id?: string; reply?: string }>(ev.data);
+      if (!matchesWS(d)) return;
       if (d?.turn_id && this.activeTurnId && d.turn_id !== this.activeTurnId) return;
       const finishedThreadId = d?.thread_id || this.activeThreadId;
       if (!d?.thread_id || d.thread_id === this.activeThreadId) {
@@ -1070,7 +1233,8 @@ class TetherStore {
     });
 
     es.addEventListener('chat.error', async (ev) => {
-      const d = safeJSON<{ thread_id?: string; turn_id?: string; error?: string }>(ev.data);
+      const d = safeJSON<{ workspace_id?: string; thread_id?: string; turn_id?: string; error?: string }>(ev.data);
+      if (!matchesWS(d)) return;
       if (d?.turn_id && this.activeTurnId && d.turn_id !== this.activeTurnId) return;
       const finishedThreadId = d?.thread_id || this.activeThreadId;
       if (!d?.thread_id || d.thread_id === this.activeThreadId) {
@@ -1085,12 +1249,68 @@ class TetherStore {
           },
         ];
       }
-      await this.finishActiveTurn(finishedThreadId, !this.abortedByUser && this.queuedPrompts.length > 0);
+      // C5: Pause queued prompts on error so 429/stuck_detection never auto-fires the rest of the queue.
+      if (this.queuedPrompts.length > 0 && !this.abortedByUser) {
+        this.notify('Queue paused after error — review and click Send now when ready.', 'warn');
+      }
+      await this.finishActiveTurn(finishedThreadId, false);
+    });
+
+    es.addEventListener('turn.activity', (ev) => {
+      const d = safeJSON<TurnActivity & { workspace_id?: string; thread_id?: string }>(ev.data);
+      if (!d || !matchesWS(d)) return;
+      if (d.turn_id && this.activeTurnId && d.turn_id !== this.activeTurnId) return;
+      if (d.active_prompt) this.activePrompt = d.active_prompt;
+      this.turnActivity = {
+        phase: d.phase,
+        detail: d.detail,
+        tool: d.tool,
+        started_at: d.started_at,
+        last_activity_at: d.last_activity_at || Date.now(),
+        turn_id: d.turn_id,
+        active_prompt: d.active_prompt,
+      };
+      this.stallWarning = null;
+    });
+
+    es.addEventListener('chat.paused', async (ev) => {
+      const d = safeJSON<
+        PauseMeta & { workspace_id?: string; thread_id?: string; turn_id?: string; message?: string }
+      >(ev.data);
+      if (!matchesWS(d)) return;
+      if (d?.turn_id && this.activeTurnId && d.turn_id !== this.activeTurnId) return;
+      const finishedThreadId = d?.thread_id || this.activeThreadId;
+      if (!d?.thread_id || d.thread_id === this.activeThreadId) {
+        const streamId = `stream-${d?.turn_id || this.activeTurnId || 'live'}`;
+        this.timeline = this.timeline.map((m) => (m.id === streamId ? { ...m, streaming: false } : m));
+        this.timeline = [
+          ...this.timeline,
+          {
+            id: `paused-${++this.timelineSeq}`,
+            kind: 'paused',
+            content: d?.message || 'Agent paused after detecting a repeating loop.',
+            pauseMeta: {
+              reason: d?.reason || 'stuck_detection',
+              kind: d?.kind,
+              tool: d?.tool,
+              args_brief: d?.args_brief,
+              repeat: d?.repeat,
+              hint: d?.hint || "Klik 'Lanjutkan' untuk melanjutkan atau beri arahan baru.",
+              resumable: d?.resumable ?? true,
+            },
+          },
+        ];
+      }
+      if (this.queuedPrompts.length > 0 && !this.abortedByUser) {
+        this.notify('Queue paused while agent is paused — review and click Send now when ready.', 'warn');
+      }
+      await this.finishActiveTurn(finishedThreadId, false);
     });
 
     for (const noticeKind of ['keys.switched', 'stream.retry_reset', 'stuck_detection'] as const) {
       es.addEventListener(noticeKind, (ev) => {
-        const d = safeJSON<{ detail?: string }>(ev.data);
+        const d = safeJSON<{ workspace_id?: string; detail?: string }>(ev.data);
+        if (!matchesWS(d)) return;
         const detail = d?.detail || ev.data;
         this.timeline = [
           ...this.timeline,
@@ -1120,31 +1340,56 @@ class TetherStore {
 
     es.addEventListener('approval.required', (ev) => {
       const apr = safeJSON<PendingApproval>(ev.data);
-      if (!apr?.id) return;
+      if (!apr?.id || !matchesWS(apr)) return;
       if (!this.pendingApprovals.some((p) => p.id === apr.id)) {
         this.pendingApprovals = [...this.pendingApprovals, apr];
       }
+      void this.refreshWorkspaces();
     });
 
     es.addEventListener('approval.resolved', (ev) => {
-      const d = safeJSON<{ id?: string }>(ev.data);
+      const d = safeJSON<{ workspace_id?: string; id?: string }>(ev.data);
+      if (!matchesWS(d)) return;
       if (d?.id) {
         this.pendingApprovals = this.pendingApprovals.filter((p) => p.id !== d.id);
       }
+      void this.refreshWorkspaces();
     });
 
     es.addEventListener('crew.status', async (ev) => {
-      const d = safeJSON<{ crew_id?: string; status?: string }>(ev.data);
+      const d = safeJSON<{ workspace_id?: string; crew_id?: string; status?: string }>(ev.data);
+      if (!matchesWS(d)) return;
       await this.refreshCrews();
-      if (d?.crew_id && d.status && d.status !== 'active' && d.crew_id in this.crewStreams) {
-        const { [d.crew_id]: _removed, ...rest } = this.crewStreams;
-        this.crewStreams = rest;
+      if (d?.crew_id && d.status && d.status !== 'active') {
+        if (d.crew_id in this.crewStreams) {
+          const { [d.crew_id]: _removed, ...rest } = this.crewStreams;
+          this.crewStreams = rest;
+        }
+        if (d.crew_id in this.crewActivity) {
+          const { [d.crew_id]: _removedAct, ...restAct } = this.crewActivity;
+          this.crewActivity = restAct;
+        }
       }
     });
 
+    es.addEventListener('crew.activity', (ev) => {
+      const d = safeJSON<TurnActivity & { workspace_id?: string; crew_id?: string }>(ev.data);
+      if (!d?.crew_id || !matchesWS(d)) return;
+      this.crewActivity = {
+        ...this.crewActivity,
+        [d.crew_id]: {
+          phase: d.phase,
+          detail: d.detail,
+          tool: d.tool,
+          started_at: d.started_at,
+          last_activity_at: d.last_activity_at || Date.now(),
+        },
+      };
+    });
+
     es.addEventListener('crew.delta', (ev) => {
-      const d = safeJSON<{ crew_id?: string; kind?: string; text?: string }>(ev.data);
-      if (!d?.crew_id) return;
+      const d = safeJSON<{ workspace_id?: string; crew_id?: string; kind?: string; text?: string }>(ev.data);
+      if (!d?.crew_id || !matchesWS(d)) return;
       const cur = this.crewStreams[d.crew_id] ?? { content: '', reasoning: '' };
       if (d.kind === 'content') {
         this.crewStreams = {

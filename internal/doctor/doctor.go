@@ -37,7 +37,7 @@ type Report struct {
 // both structured checks and CLI-formatted text.
 func Run(workspace string, fix bool, version string) Report {
 	if strings.TrimSpace(version) == "" {
-		version = "0.3.0"
+		version = "0.4.0"
 	}
 	rep := Report{
 		Workspace: workspace,

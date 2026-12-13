@@ -294,8 +294,15 @@
     }
   }
 
+  let confirmDeleteName = $state('');
+
   async function deleteServer(s: ExternalMCPConfig) {
     if (!s.name || mcpBusy) return;
+    if (confirmDeleteName !== s.name) {
+      confirmDeleteName = s.name;
+      return;
+    }
+    confirmDeleteName = '';
     mcpBusy = true;
     mcpErr = '';
     try {
@@ -408,10 +415,18 @@
                   <button
                     type="button"
                     class="btn btn-sm btn-danger"
-                    aria-label="Delete {s.name}"
+                    disabled={mcpBusy}
+                    aria-label={confirmDeleteName === s.name ? `Confirm delete ${s.name}` : `Delete ${s.name}`}
                     onclick={() => deleteServer(s)}
+                    onblur={() => {
+                      if (confirmDeleteName === s.name) confirmDeleteName = '';
+                    }}
                   >
-                    <Icon name="close" size={12} />
+                    {#if confirmDeleteName === s.name}
+                      <span>Confirm?</span>
+                    {:else}
+                      <Icon name="close" size={12} />
+                    {/if}
                   </button>
                 </div>
               </div>

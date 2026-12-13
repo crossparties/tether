@@ -620,7 +620,7 @@ func (c *externalClient) initialize(ctx context.Context) error {
 		"capabilities":    map[string]any{},
 		"clientInfo": map[string]any{
 			"name":    "tether",
-			"version": "0.3.0",
+			"version": "0.4.0",
 		},
 	}
 	if _, err := c.transport.call(ctx, "initialize", params); err != nil {

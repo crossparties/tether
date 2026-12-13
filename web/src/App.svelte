@@ -128,13 +128,22 @@
     }
   }
 
+  function handleWindowClick(e: MouseEvent) {
+    if (!app.modelPopoverOpen && !app.usagePopoverOpen) return;
+    if (e.target instanceof Element && e.target.closest('.pop-anchor')) return;
+    app.modelPopoverOpen = false;
+    app.usagePopoverOpen = false;
+  }
+
   onMount(() => {
     window.addEventListener('keydown', onGlobalKeydown);
+    window.addEventListener('click', handleWindowClick);
     app.init();
   });
 
   onDestroy(() => {
     window.removeEventListener('keydown', onGlobalKeydown);
+    window.removeEventListener('click', handleWindowClick);
     app.disconnectSSE();
   });
 
@@ -159,7 +168,7 @@
 
 {#if app.bootstrapping}
   <div class="boot">
-    <span class="pill pill-main">Tether v0.3.0</span>
+    <span class="pill pill-main">Tether v0.4.0</span>
     <span>Connecting to local workspace…</span>
   </div>
 {:else if app.authRequired}
@@ -373,15 +382,17 @@
     </header>
 
     <main class="main-area">
-      {#if app.activeView === 'settings'}
-        {#await import('./views/SettingsView.svelte')}
-          <div class="boot"><span>Loading settings…</span></div>
-        {:then { default: SettingsView }}
-          <SettingsView />
-        {/await}
-      {:else}
-        <ChatWorkspace />
-      {/if}
+      {#key app.workspaceId}
+        {#if app.activeView === 'settings'}
+          {#await import('./views/SettingsView.svelte')}
+            <div class="boot"><span>Loading settings…</span></div>
+          {:then { default: SettingsView }}
+            <SettingsView />
+          {/await}
+        {:else}
+          <ChatWorkspace />
+        {/if}
+      {/key}
     </main>
   </div>
 
@@ -476,7 +487,7 @@
   }
 
   .branch {
-    color: var(--text-muted);
+    color: var(--subtext);
     font-size: 12px;
   }
 

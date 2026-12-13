@@ -926,3 +926,36 @@ func TestApprovalGateQueueScrollResetHeaderBadgeAndContextEscape(t *testing.T) {
 		}
 	}
 }
+
+type fakeResumablePauseErr struct {
+	msg  string
+	hint string
+}
+
+func (e *fakeResumablePauseErr) Error() string          { return e.msg }
+func (e *fakeResumablePauseErr) IsResumablePause() bool { return true }
+func (e *fakeResumablePauseErr) PauseHint() string      { return e.hint }
+
+func TestTUIRendersResumablePauseNoticeInsteadOfHardError(t *testing.T) {
+	ui.SetEnabled(false)
+	defer ui.ClearOverride()
+
+	m := NewModel(".")
+	m = m.Update(WindowSizeMsg{Width: 100, Height: 28})
+	m = m.Update(AgentTurnDoneMsg{
+		WorkerID: "main",
+		Err: &fakeResumablePauseErr{
+			msg:  "stuck_detection: paused after 3 identical repetitions of run_command",
+			hint: "Ketik 'continue' untuk melanjutkan dengan strategi berbeda.",
+		},
+		Elapsed: 1500 * time.Millisecond,
+	})
+	last := m.Stream[len(m.Stream)-1]
+	if !strings.Contains(last.Title, "⏸ Paused") {
+		t.Fatalf("expected ⏸ Paused notice title, got %q", last.Title)
+	}
+	body := strings.Join(last.Body, "\n")
+	if !strings.Contains(body, "stuck_detection") || !strings.Contains(body, "continue") {
+		t.Fatalf("expected paused notice body with diagnostic and hint, got %q", body)
+	}
+}

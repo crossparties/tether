@@ -15,10 +15,11 @@ const sseRingCapacity = 2048
 
 // SSEEvent is one numbered event stored in the multiplexed SSE ring buffer.
 type SSEEvent struct {
-	ID        int64           `json:"id"`
-	Event     string          `json:"event"`
-	Data      json.RawMessage `json:"data"`
-	Timestamp string          `json:"timestamp"`
+	ID          int64           `json:"id"`
+	Event       string          `json:"event"`
+	WorkspaceID string          `json:"workspace_id,omitempty"`
+	Data        json.RawMessage `json:"data"`
+	Timestamp   string          `json:"timestamp"`
 }
 
 // EventHub multiplexes live runtime events to SSE subscribers and retains a
@@ -46,7 +47,14 @@ func NewEventHub(capacity int) *EventHub {
 
 // Publish assigns a strictly increasing integer ID, appends to the ring buffer,
 // and fans out to active subscribers without blocking on slow consumers.
+// Publish broadcasts a global (workspace-agnostic) SSE event to all subscribers.
 func (h *EventHub) Publish(event string, payload any) SSEEvent {
+	return h.PublishWorkspace("", event, payload)
+}
+
+// PublishWorkspace broadcasts an SSE event scoped to workspaceID (injecting
+// workspace_id into JSON object payloads so multi-tab clients can route cleanly).
+func (h *EventHub) PublishWorkspace(workspaceID, event string, payload any) SSEEvent {
 	var raw json.RawMessage
 	switch v := payload.(type) {
 	case json.RawMessage:
@@ -68,6 +76,18 @@ func (h *EventHub) Publish(event string, payload any) SSEEvent {
 		raw = b
 	}
 
+	if wsID := strings.TrimSpace(workspaceID); wsID != "" {
+		var obj map[string]any
+		if json.Unmarshal(raw, &obj) == nil && obj != nil {
+			if _, exists := obj["workspace_id"]; !exists {
+				obj["workspace_id"] = wsID
+				if enriched, err := json.Marshal(obj); err == nil {
+					raw = enriched
+				}
+			}
+		}
+	}
+
 	var compact bytes.Buffer
 	if json.Compact(&compact, raw) == nil {
 		raw = compact.Bytes()
@@ -82,10 +102,11 @@ func (h *EventHub) Publish(event string, payload any) SSEEvent {
 	}
 	h.nextID++
 	ev := SSEEvent{
-		ID:        h.nextID,
-		Event:     event,
-		Data:      raw,
-		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+		ID:          h.nextID,
+		Event:       event,
+		WorkspaceID: strings.TrimSpace(workspaceID),
+		Data:        raw,
+		Timestamp:   time.Now().UTC().Format(time.RFC3339Nano),
 	}
 	if len(h.ring) >= h.capacity {
 		copy(h.ring, h.ring[1:])
@@ -174,6 +195,18 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	filterWSID := s.requestedWorkspaceID(r)
+	matchesFilter := func(ev SSEEvent) bool {
+		if filterWSID == "" {
+			return true
+		}
+		return ev.WorkspaceID == "" || ev.WorkspaceID == filterWSID
+	}
+
 	rawLastID := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
 	if rawLastID == "" {
 		rawLastID = strings.TrimSpace(r.URL.Query().Get("lastEventId"))
@@ -200,22 +233,23 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 
 	rc := http.NewResponseController(w)
-	_, run := s.activeState()
+	_, run := slot.activeState()
 	threadID := ""
 	if run != nil {
 		threadID = run.ThreadID()
 	}
 	latestID := s.hub.LatestID()
-	s.turnMu.Lock()
-	turnActive := s.activeTurnCancel != nil
-	activeTurnID := s.activeTurnID
-	s.turnMu.Unlock()
+	turnActive, activeTurnID, activePrompt, turnAct := slot.turnSnapshot()
 	connPayload, _ := json.Marshal(map[string]any{
+		"workspace_id":      slot.ID,
+		"workspace":         slot.Workspace,
 		"thread_id":         threadID,
 		"last_event_id":     latestID,
 		"turn_active":       turnActive,
 		"active_turn_id":    activeTurnID,
-		"pending_approvals": s.listPendingApprovals(),
+		"active_prompt":     activePrompt,
+		"turn_activity":     turnAct,
+		"pending_approvals": slot.listPendingApprovals(),
 	})
 	fmt.Fprintf(w, "event: connected\ndata: %s\n\n", connPayload)
 	_ = rc.Flush()
@@ -223,6 +257,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	var maxSentID int64
 	if hasLastID {
 		for _, ev := range s.hub.ReplaySince(lastID) {
+			if !matchesFilter(ev) {
+				continue
+			}
 			writeSSEFrame(w, ev)
 			if ev.ID > maxSentID {
 				maxSentID = ev.ID
@@ -243,6 +280,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case ev, open := <-ch:
 			if !open {
 				return
+			}
+			if !matchesFilter(ev) {
+				continue
 			}
 			if hasLastID && ev.ID <= maxSentID {
 				continue

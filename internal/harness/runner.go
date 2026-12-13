@@ -37,29 +37,38 @@ const (
 
 // Config holds Universal API Harness settings
 type Config struct {
-	Provider          string
-	BaseURL           string
-	APIKey            string
-	Model             string
-	MaxSteps          int
-	ContextWindow     int
-	CondenseRatio     float64
-	CondenseMaxEvents int
-	Out               io.Writer
-	StreamIdleTimeout time.Duration
-	WarmCacheInterval time.Duration
-	WarmCacheMaxPings int
-	WarmCacheIdleMax  time.Duration
-	ExternalMCP       *mcp.ClientManager
+	Provider                string
+	BaseURL                 string
+	APIKey                  string
+	Model                   string
+	MaxSteps                int
+	ContextWindow           int
+	CondenseRatio           float64
+	CondenseMaxEvents       int
+	Out                     io.Writer
+	StreamIdleTimeout       time.Duration
+	WarmCacheInterval       time.Duration
+	WarmCacheMaxPings       int
+	WarmCacheIdleMax        time.Duration
+	ExternalMCP             *mcp.ClientManager
+	AllowCrossProviderOn429 bool
+	MaxInFlightPerKey       int
+	AnthropicCacheTTL       string
+	SharedKeyGate           *KeyGate
+	SharedKeyPool           *KeyPool
 }
 
 type callSnapshot struct {
-	provider    string
-	baseURL     string
-	apiKey      string
-	model       string
-	pinnedKeyID string
-	idleTimeout time.Duration
+	provider                string
+	baseURL                 string
+	apiKey                  string
+	model                   string
+	pinnedKeyID             string
+	idleTimeout             time.Duration
+	anthropicCacheTTL       string
+	allowCrossProviderOn429 bool
+	workspace               string
+	threadID                string
 }
 
 type providerPreset struct {
@@ -224,6 +233,7 @@ type Runner struct {
 
 	extMCP       *mcp.ClientManager
 	keyPool      *KeyPool
+	keyGate      *KeyGate
 	pinnedKeyID  string
 	usageTracker *UsageTracker
 	crews        map[string]*crewHandle
@@ -246,6 +256,13 @@ type Runner struct {
 	warmCachePings    int
 	warmCacheDisabled bool
 
+	activityPhase     string
+	activityDetail    string
+	activityStartedAt int64
+	lastActivityAt    int64
+	stuckStreakCount  int
+	lastStuckSig      string
+
 	onEvent  func(kind, detail string)
 	execTool func(toolCall) string
 }
@@ -266,6 +283,11 @@ func NewRunner(engine *core.Engine, cfg Config) *Runner {
 		_, _ = engine.EnsureThread(threadID, "Main Thread")
 	}
 
+	gate := cfg.SharedKeyGate
+	if gate == nil {
+		gate = NewKeyGate(cfg.MaxInFlightPerKey)
+	}
+
 	r := &Runner{
 		engine:           engine,
 		hooks:            hooks.NewHandler(engine),
@@ -275,6 +297,7 @@ func NewRunner(engine *core.Engine, cfg Config) *Runner {
 		agentType:        "main",
 		usageID:          "main",
 		threadID:         threadID,
+		keyGate:          gate,
 		usageTracker:     NewUsageTracker(),
 		activeFileHashes: make(map[string]string),
 		crews:            make(map[string]*crewHandle),
@@ -287,7 +310,9 @@ func NewRunner(engine *core.Engine, cfg Config) *Runner {
 		r.extMCP = mcp.NewClientManager(engine.Workspace)
 	}
 
-	if explicit && os.Getenv("TETHER_CONFIG_DIR") == "" {
+	if cfg.SharedKeyPool != nil {
+		r.keyPool = cfg.SharedKeyPool
+	} else if explicit && os.Getenv("TETHER_CONFIG_DIR") == "" {
 		// Isolate explicit test/flag configurations from user's global ~/.config/tether.
 		r.keyPool = NewKeyPoolWithCandidates(engine, client, []KeyCandidate{{
 			Provider: resolved.Provider,
@@ -318,6 +343,14 @@ func NewRunner(engine *core.Engine, cfg Config) *Runner {
 		}
 	}
 
+	if r.keyPool != nil {
+		if r.keyPool.KeyGate() == nil {
+			r.keyPool.SetKeyGate(r.keyGate)
+		} else if cfg.SharedKeyGate == nil {
+			r.keyGate = r.keyPool.KeyGate()
+		}
+	}
+
 	if r.keyPool != nil && r.keyPool.Len() > 0 {
 		if cand, ok := r.keyPool.SelectKey(context.Background(), r.cfg.Provider, r.cfg.Model); ok {
 			r.applyKeyCandidate(cand, !explicit)
@@ -344,11 +377,42 @@ func (r *Runner) SetKeyPool(pool *KeyPool) {
 	r.keyPool = pool
 	r.pinnedKeyID = ""
 	prov, model := r.cfg.Provider, r.cfg.Model
+	gate := r.keyGate
 	r.mu.Unlock()
-	if pool != nil && pool.Len() > 0 {
-		if cand, ok := pool.SelectKey(context.Background(), prov, model); ok {
-			r.applyKeyCandidate(cand, true)
+	if pool != nil {
+		if pool.KeyGate() == nil && gate != nil {
+			pool.SetKeyGate(gate)
+		} else if pool.KeyGate() != nil {
+			r.mu.Lock()
+			r.keyGate = pool.KeyGate()
+			r.mu.Unlock()
 		}
+		if pool.Len() > 0 {
+			if cand, ok := pool.SelectKey(context.Background(), prov, model); ok {
+				r.applyKeyCandidate(cand, true)
+			}
+		}
+	}
+}
+
+// KeyGate returns the concurrency gate governing LLM requests for this runner.
+func (r *Runner) KeyGate() *KeyGate {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.keyGate
+}
+
+// SetKeyGate attaches a shared KeyGate to this runner and its active KeyPool.
+func (r *Runner) SetKeyGate(gate *KeyGate) {
+	if gate == nil {
+		return
+	}
+	r.mu.Lock()
+	r.keyGate = gate
+	pool := r.keyPool
+	r.mu.Unlock()
+	if pool != nil {
+		pool.SetKeyGate(gate)
 	}
 }
 
@@ -508,13 +572,21 @@ func (r *Runner) snapshotCallConfig() callSnapshot {
 	if idle <= 0 {
 		idle = defaultStreamIdleTimeout
 	}
+	ws := ""
+	if r.engine != nil {
+		ws = r.engine.Workspace
+	}
 	return callSnapshot{
-		provider:    r.cfg.Provider,
-		baseURL:     r.cfg.BaseURL,
-		apiKey:      r.cfg.APIKey,
-		model:       r.cfg.Model,
-		pinnedKeyID: r.pinnedKeyID,
-		idleTimeout: idle,
+		provider:                r.cfg.Provider,
+		baseURL:                 r.cfg.BaseURL,
+		apiKey:                  r.cfg.APIKey,
+		model:                   r.cfg.Model,
+		pinnedKeyID:             r.pinnedKeyID,
+		idleTimeout:             idle,
+		anthropicCacheTTL:       r.cfg.AnthropicCacheTTL,
+		allowCrossProviderOn429: r.cfg.AllowCrossProviderOn429,
+		workspace:               ws,
+		threadID:                r.threadID,
 	}
 }
 
@@ -743,6 +815,10 @@ func (r *Runner) emitNotice(kind, detail string, out io.Writer, onDelta func(kin
 }
 
 func (r *Runner) applyKeyCandidate(cand KeyCandidate, updateModelAndURL bool) {
+	r.applyKeyCandidateWithPin(cand, updateModelAndURL, true)
+}
+
+func (r *Runner) applyKeyCandidateWithPin(cand KeyCandidate, updateModelAndURL, persistPin bool) {
 	r.mu.Lock()
 	prevProvider := r.cfg.Provider
 	r.cfg.Provider = cand.Provider
@@ -762,7 +838,7 @@ func (r *Runner) applyKeyCandidate(cand KeyCandidate, updateModelAndURL bool) {
 	r.pinnedKeyID = cand.Entry.ID
 	r.mu.Unlock()
 
-	if pool != nil {
+	if persistPin && pool != nil {
 		pool.SetPinnedKeyID(cand.Entry.ID)
 	}
 }
@@ -957,6 +1033,7 @@ func (r *Runner) runWithOptions(ctx context.Context, prompt string, out io.Write
 	}
 
 	if should, _ := r.ShouldCondense(messages); should {
+		r.emitActivity("condensing", "Compacting conversation context…", "")
 		if condensed, res, cerr := r.condenseMessagesWithOptions(ctx, messages, false, true); cerr == nil && res.Condensed {
 			messages = condensed
 			r.mu.Lock()
@@ -968,15 +1045,38 @@ func (r *Runner) runWithOptions(ctx context.Context, prompt string, out io.Write
 		}
 	}
 
+	var lastStreamActTime int64
+	var lastStreamActKind string
+	wrappedOnDelta := func(kind, text string) {
+		if kind == "content" || kind == "reasoning" {
+			nowMs := time.Now().UnixMilli()
+			if kind != lastStreamActKind || nowMs-lastStreamActTime >= 1500 {
+				lastStreamActKind = kind
+				lastStreamActTime = nowMs
+				if kind == "reasoning" {
+					r.emitActivity("streaming", "Thinking…", "")
+				} else {
+					r.emitActivity("streaming", "Writing response…", "")
+				}
+			}
+		}
+		if onDelta != nil {
+			onDelta(kind, text)
+		}
+	}
+
 	var lastCallSig, lastErrSig, lastStepSig string
 	callStreak, errStreak, stepStreak := 0, 0, 0
 	seenCallCounts := make(map[string]int)
+	var stepSigHistory []string
+	cycleWarned := false
 	step0Committed := false
 
 	// 2. Agentic Tool-Execution Loop (strictly append-only; no per-step sliding compaction)
 	for step := 0; maxSteps <= 0 || step < maxSteps; step++ {
 		if step > 0 {
 			if should, _ := r.ShouldCondenseMidTurn(messages); should {
+				r.emitActivity("condensing", "Compacting conversation context…", "")
 				if condensed, res, cerr := r.condenseMessages(ctx, messages, true); cerr == nil && res.Condensed {
 					messages = condensed
 					r.mu.Lock()
@@ -986,7 +1086,7 @@ func (r *Runner) runWithOptions(ctx context.Context, prompt string, out io.Write
 			}
 		}
 
-		msg, finishReason, err := r.callAPIWithFailoverUsageID(ctx, usageID, messages, apiTools, effectiveOut, onDelta)
+		msg, finishReason, err := r.callAPIWithFailoverUsageID(ctx, usageID, messages, apiTools, effectiveOut, wrappedOnDelta)
 		if err != nil {
 			if step0Committed {
 				r.commitPartialTurnHistory(messages, usageID)
@@ -1049,6 +1149,7 @@ func (r *Runner) runWithOptions(ctx context.Context, prompt string, out io.Write
 		if len(msg.ToolCalls) == 0 {
 			r.mu.Lock()
 			r.history = messages
+			r.resetStuckStreakLocked()
 			r.mu.Unlock()
 			if r.engine != nil {
 				_ = r.engine.AddContext(curSnap.provider, "assistant", msg.Content)
@@ -1089,22 +1190,14 @@ func (r *Runner) runWithOptions(ctx context.Context, prompt string, out io.Write
 			return "", ctx.Err()
 		}
 		stepSigs := make([]string, len(msg.ToolCalls))
-		var stuckTool string
+		stepToolMsgs := make([]chatMessage, len(msg.ToolCalls))
+		var stuckKind, stuckTool, stuckArgs, stuckSig string
+		stuckRepeat := 0
 		for i, tc := range msg.ToolCalls {
 			outText := outcomes[i].text
 			sig := toolCallSignature(tc.Function.Name, tc.Function.Arguments, outText)
 			stepSigs[i] = sig
 			seenCallCounts[sig]++
-			if isReadOnlyToolCall(tc) && (seenCallCounts[sig] == 2 || seenCallCounts[sig] == 3) {
-				outText += "\n\n[TETHER HARNESS NOTICE: You have already executed this exact read/search tool call earlier in this turn and received the same output. Do NOT re-read the same files in a loop; synthesize what you already know and provide your answer or proceed to the next distinct step.]"
-			}
-			toolMsg := chatMessage{
-				Role:       "tool",
-				ToolCallID: tc.ID,
-				Content:    outText,
-			}
-			messages = append(messages, toolMsg)
-			r.persistMessageEvent("tool", usageID, toolMsg)
 			if sig == lastCallSig {
 				callStreak++
 			} else {
@@ -1123,19 +1216,61 @@ func (r *Runner) runWithOptions(ctx context.Context, prompt string, out io.Write
 				lastErrSig = ""
 				errStreak = 0
 			}
-			if stuckTool == "" && (callStreak >= defaultStuckRepeatLimit || errStreak >= defaultStuckRepeatLimit || seenCallCounts[sig] >= 4) {
-				stuckTool = tc.Function.Name
+			if isReadOnlyToolCall(tc) && (seenCallCounts[sig] == 2 || seenCallCounts[sig] == 3) {
+				outText += "\n\n[TETHER HARNESS NOTICE: You have already executed this exact read/search tool call earlier in this turn and received the same output. Do NOT re-read the same files in a loop; synthesize what you already know and provide your answer or proceed to the next distinct step.]"
+			} else if !isReadOnlyToolCall(tc) && (callStreak == 2 || errStreak == 2) {
+				outText += "\n\n[TETHER HARNESS WARNING: This exact tool call or error has now occurred twice in a row. Do NOT repeat the same command or arguments; inspect the error carefully, change your approach, or ask the user for guidance.]"
 			}
-		}
-		if stuckTool != "" {
-			r.mu.Lock()
-			r.history = messages
-			r.mu.Unlock()
-			r.emitNotice("stuck_detection", fmt.Sprintf("stopped after %d identical repetitions of %s", defaultStuckRepeatLimit, stuckTool), effectiveOut, onDelta)
-			return "", fmt.Errorf("stuck_detection: aborted after %d identical repetitions of %s", defaultStuckRepeatLimit, stuckTool)
+			stepToolMsgs[i] = chatMessage{
+				Role:       "tool",
+				ToolCallID: tc.ID,
+				Content:    outText,
+			}
+			if stuckTool == "" {
+				switch {
+				case callStreak >= defaultStuckRepeatLimit:
+					stuckKind = "tool_repeat"
+					stuckTool = tc.Function.Name
+					stuckArgs = tc.Function.Arguments
+					stuckSig = sig
+					stuckRepeat = callStreak
+				case errStreak >= defaultStuckRepeatLimit:
+					stuckKind = "error_repeat"
+					stuckTool = tc.Function.Name
+					stuckArgs = tc.Function.Arguments
+					stuckSig = toolCallErrSignature(tc.Function.Name, tc.Function.Arguments)
+					stuckRepeat = errStreak
+				case seenCallCounts[sig] >= 4:
+					stuckKind = "total_repeat"
+					stuckTool = tc.Function.Name
+					stuckArgs = tc.Function.Arguments
+					stuckSig = sig
+					stuckRepeat = seenCallCounts[sig]
+				}
+			}
 		}
 
 		stepSig := strings.Join(stepSigs, "|")
+		if stepSig != "" {
+			stepSigHistory = append(stepSigHistory, stepSig)
+		}
+		cyclePeriod, cycleCount := detectOscillationCycle(stepSigHistory)
+		if stuckTool == "" && cyclePeriod > 0 && cycleCount == 2 && !cycleWarned && len(stepToolMsgs) > 0 {
+			cycleWarned = true
+			stepToolMsgs[len(stepToolMsgs)-1].Content += fmt.Sprintf(
+				"\n\n[TETHER HARNESS WARNING: Detected an oscillating %d-step tool cycle repeating without progress. Break out of this loop by changing strategy, inspecting the root error, or asking the user.]",
+				cyclePeriod,
+			)
+		}
+		for _, toolMsg := range stepToolMsgs {
+			messages = append(messages, toolMsg)
+			r.persistMessageEvent("tool", usageID, toolMsg)
+		}
+
+		if stuckTool != "" {
+			return "", r.buildStuckPause(stuckKind, stuckTool, stuckArgs, stuckSig, stuckRepeat, messages, effectiveOut, onDelta)
+		}
+
 		if stepSig != "" && stepSig == lastStepSig {
 			stepStreak++
 		} else {
@@ -1143,11 +1278,19 @@ func (r *Runner) runWithOptions(ctx context.Context, prompt string, out io.Write
 			stepStreak = 1
 		}
 		if stepStreak >= defaultStuckRepeatLimit {
-			r.mu.Lock()
-			r.history = messages
-			r.mu.Unlock()
-			r.emitNotice("stuck_detection", fmt.Sprintf("stopped after %d identical tool-batch repetitions", stepStreak), effectiveOut, onDelta)
-			return "", fmt.Errorf("stuck_detection: aborted after %d identical tool-batch repetitions", stepStreak)
+			toolLabel := ""
+			if len(msg.ToolCalls) > 0 {
+				toolLabel = msg.ToolCalls[0].Function.Name
+			}
+			return "", r.buildStuckPause("batch_repeat", toolLabel, "", stepSig, stepStreak, messages, effectiveOut, onDelta)
+		}
+		if cyclePeriod > 0 && cycleCount >= 3 {
+			toolLabel := ""
+			if len(msg.ToolCalls) > 0 {
+				toolLabel = msg.ToolCalls[0].Function.Name
+			}
+			cycleSig := strings.Join(stepSigHistory[len(stepSigHistory)-cyclePeriod:], "->")
+			return "", r.buildStuckPause("cycle_repeat", toolLabel, "", cycleSig, cycleCount, messages, effectiveOut, onDelta)
 		}
 	}
 
@@ -1368,6 +1511,7 @@ func (r *Runner) executeGuardedToolStatusWithCtx(ctx context.Context, tc toolCal
 	}
 
 	if isCrewToolName(tc.Function.Name) {
+		r.emitActivity("waiting_crew", FormatToolActivity(tc.Function.Name, argMap), tc.Function.Name)
 		r.printToolAction(out, tc.Function.Name, argMap)
 		return r.executeCrewTool(ctx, tc.Function.Name, rawArgs)
 	}
@@ -1407,6 +1551,7 @@ func (r *Runner) executeGuardedToolStatusWithCtx(ctx context.Context, tc toolCal
 			r.writef(out, "🛑 [Tether Guard Blocked %s (%s)] %s\n", tc.Function.Name, agentType, authErr)
 			return authErr, true
 		}
+		r.emitActivity("executing_tool", FormatToolActivity(tc.Function.Name, argMap), tc.Function.Name)
 		r.printToolAction(out, tc.Function.Name, argMap)
 		res, isErr := extMgr.CallTool(ctx, tc.Function.Name, argMap)
 		_, _ = r.hooks.Handle("PostToolUse", mustJSONReader(hookIn))
@@ -1417,6 +1562,7 @@ func (r *Runner) executeGuardedToolStatusWithCtx(ctx context.Context, tc toolCal
 		return fmt.Sprintf("DENIED BY TETHER GUARD: tool %q is not exposed to the agent", tc.Function.Name), true
 	}
 
+	r.emitActivity("executing_tool", FormatToolActivity(tc.Function.Name, argMap), tc.Function.Name)
 	r.printToolAction(out, tc.Function.Name, argMap)
 	res, isErr := r.mcp.CallTool(tc.Function.Name, json.RawMessage(tc.Function.Arguments))
 	if tc.Function.Name == "edit_file" || tc.Function.Name == "write_file" {
@@ -1615,14 +1761,21 @@ func (r *Runner) keyLabel(pool *KeyPool, keyID, fallbackProvider string) string 
 	return fallbackProvider
 }
 
+const maxTransientBackoffBudget = 10 * time.Second
+
 func (r *Runner) callAPIWithFailoverUsageID(ctx context.Context, usageID string, messages []chatMessage, tools []openAITool, out io.Writer, onDelta func(kind, text string)) (chatMessage, string, error) {
 	pool := r.KeyPool()
-	maxAttempts := 3
-	if pool != nil && pool.Len()+2 > maxAttempts {
-		maxAttempts = pool.Len() + 2
+	gate := r.KeyGate()
+	maxAttempts := 4
+	if pool != nil && pool.Len()+3 > maxAttempts {
+		maxAttempts = pool.Len() + 3
 	}
 
 	var lastErr error
+	var backoffUsed time.Duration
+	transientRetry := 0
+	triedCrossProvider := false
+
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if ctx.Err() != nil {
 			if lastErr != nil {
@@ -1640,8 +1793,28 @@ func (r *Runner) callAPIWithFailoverUsageID(ctx context.Context, usageID string,
 		curKeyID := snap.pinnedKeyID
 		curLabel := r.keyLabel(pool, curKeyID, snap.provider)
 
+		release := func() {}
+		if gate != nil {
+			if pool != nil {
+				if cd := pool.CooldownRemaining(curKeyID); cd > 0 {
+					r.emitActivity("waiting_key", fmt.Sprintf("Waiting for %s key cooldown (%ds)…", snap.provider, int(cd.Seconds())+1), "")
+				}
+			}
+			rel, _, gateErr := gate.Acquire(ctx, curKeyID, snap.provider, pool)
+			if gateErr != nil {
+				if lastErr != nil {
+					return chatMessage{}, "", lastErr
+				}
+				return chatMessage{}, "", gateErr
+			}
+			release = rel
+		}
+
+		r.emitActivity("calling_llm", fmt.Sprintf("Waiting for %s…", snap.model), "")
 		callStart := time.Now()
 		msg, finishReason, usage, err := r.callAPI(ctx, snap, reqMsgs, tools, onDelta)
+		release()
+
 		if err == nil {
 			if usage.ttft <= 0 {
 				usage.ttft = time.Since(callStart)
@@ -1690,23 +1863,66 @@ func (r *Runner) callAPIWithFailoverUsageID(ctx context.Context, usageID string,
 				cd = pool.CooldownDefault()
 			}
 			pool.MarkCooldown(curKeyID, cd)
-			// Prefer another enabled healthy key on the SAME provider first.
-			if next, ok := pool.SelectFailoverKey(curKeyID, snap.provider, snap.model, true); ok && next.Entry.ID != curKeyID {
+			if gate != nil {
+				gate.NoteRateLimit(curKeyID, cd)
+			}
+
+			// Stage 1: Strictly prefer another healthy key on the SAME provider so
+			// server-side KV prompt-cache prefixes remain intact.
+			if next, ok := pool.SelectSameProviderFailoverKey(curKeyID, snap.provider, snap.model); ok && next.Entry.ID != curKeyID {
 				r.emitNotice("stream.retry_reset", fmt.Sprintf("%s (retrying on %s/%s)", aerr.Error(), next.Provider, next.Entry.ID), out, onDelta)
 				r.applyKeyCandidate(next, true)
 				r.emitNotice("keys.switched", fmt.Sprintf("%s:%s -> %s:%s (transient %d)", snap.provider, curKeyID, next.Provider, next.Entry.ID, aerr.StatusCode), out, onDelta)
 				continue
 			}
-			// No backup key available: honor brief bounded cooldown before retrying.
-			if attempt < maxAttempts-1 {
-				waitDur := min(cd, 2*time.Second)
-				r.emitNotice("stream.retry_reset", fmt.Sprintf("%s (cooldown %s)", aerr.Error(), waitDur), out, onDelta)
+
+			// Stage 2: Bounded backoff on the same key/provider instead of discarding
+			// KV-cache via premature cross-provider switching.
+			if attempt < maxAttempts-1 && backoffUsed < maxTransientBackoffBudget {
+				waitDur := cd
+				if aerr.RetryAfter <= 0 {
+					base := pool.CooldownDefault()
+					if base <= 0 {
+						base = time.Second
+					}
+					waitDur = base << min(transientRetry, 2)
+				}
+				if waitDur > 4*time.Second {
+					waitDur = 4 * time.Second
+				}
+				remBudget := maxTransientBackoffBudget - backoffUsed
+				if waitDur > remBudget {
+					waitDur = remBudget
+				}
+				// Add small deterministic jitter (up to ~12%) to break synchronized retries across workspaces.
+				if waitDur >= 8*time.Millisecond {
+					jitter := time.Duration(time.Now().UnixNano() % int64(waitDur/8+1))
+					if backoffUsed+waitDur+jitter <= maxTransientBackoffBudget {
+						waitDur += jitter
+					}
+				}
+				backoffUsed += waitDur
+				transientRetry++
+				r.emitNotice("stream.retry_reset", fmt.Sprintf("%s (same-provider backoff %s)", aerr.Error(), waitDur.Round(time.Millisecond)), out, onDelta)
+				timer := time.NewTimer(waitDur)
 				select {
-				case <-time.After(waitDur):
+				case <-timer.C:
 				case <-ctx.Done():
+					timer.Stop()
 					return chatMessage{}, "", ctx.Err()
 				}
 				continue
+			}
+
+			// Stage 3: Opt-in non-sticky cross-provider fallback only after backoff budget is exhausted.
+			if snap.allowCrossProviderOn429 && !triedCrossProvider && attempt < maxAttempts-1 {
+				if next, ok := pool.SelectCrossProviderFailoverKeyNonSticky(curKeyID, snap.provider, snap.model); ok && next.Entry.ID != curKeyID {
+					triedCrossProvider = true
+					r.emitNotice("stream.retry_reset", fmt.Sprintf("%s (backoff exhausted; temporary fallback %s/%s)", aerr.Error(), next.Provider, next.Entry.ID), out, onDelta)
+					r.applyKeyCandidateWithPin(next, true, false)
+					r.emitNotice("keys.switched", fmt.Sprintf("%s:%s -> %s:%s (transient %d fallback)", snap.provider, curKeyID, next.Provider, next.Entry.ID, aerr.StatusCode), out, onDelta)
+					continue
+				}
 			}
 			return chatMessage{}, "", err
 
@@ -1745,7 +1961,12 @@ func (r *Runner) prepareChatPayload(snap callSnapshot, messages []chatMessage, t
 	useCacheCtrl := SupportsCacheControl(snap.provider, snap.baseURL, snap.model)
 	payload := map[string]any{
 		"model":    snap.model,
-		"messages": buildWireMessages(messages, useCacheCtrl),
+		"messages": buildWireMessagesWithTTL(messages, useCacheCtrl, snap.anthropicCacheTTL),
+	}
+	if SupportsPromptCacheKey(snap.provider, snap.baseURL) {
+		if ck := BuildPromptCacheKey(snap.workspace, snap.threadID); ck != "" {
+			payload["prompt_cache_key"] = ck
+		}
 	}
 	// DeepSeek API spec: omit "tools" completely when empty (sending "tools": null or [] is discouraged)
 	if len(tools) > 0 {
@@ -1815,18 +2036,26 @@ func (r *Runner) callAPI(ctx context.Context, snap callSnapshot, messages []chat
 func (r *Runner) WarmCache(ctx context.Context) (bool, error) {
 	r.mu.RLock()
 	agentType := r.agentType
+	ws := ""
+	if r.engine != nil {
+		ws = r.engine.Workspace
+	}
 	snap := callSnapshot{
-		provider:    r.cfg.Provider,
-		baseURL:     r.cfg.BaseURL,
-		apiKey:      r.cfg.APIKey,
-		model:       r.cfg.Model,
-		pinnedKeyID: r.pinnedKeyID,
-		idleTimeout: r.cfg.StreamIdleTimeout,
+		provider:          r.cfg.Provider,
+		baseURL:           r.cfg.BaseURL,
+		apiKey:            r.cfg.APIKey,
+		model:             r.cfg.Model,
+		pinnedKeyID:       r.pinnedKeyID,
+		idleTimeout:       r.cfg.StreamIdleTimeout,
+		anthropicCacheTTL: r.cfg.AnthropicCacheTTL,
+		workspace:         ws,
+		threadID:          r.threadID,
 	}
 	lastAct := r.lastUserActivity
 	maxPings := r.cfg.WarmCacheMaxPings
 	idleMax := r.cfg.WarmCacheIdleMax
 	pool := r.keyPool
+	gate := r.keyGate
 	var msgs []chatMessage
 	if len(r.history) >= 2 {
 		msgs = []chatMessage{r.history[0], r.history[1]}
@@ -1871,6 +2100,10 @@ func (r *Runner) WarmCache(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 
+	if gate != nil && gate.RecentGlobalRateLimit(5*time.Minute) {
+		return false, nil
+	}
+
 	r.warmCacheMu.Lock()
 	if r.warmCacheDisabled || r.warmCachePings >= maxPings {
 		r.warmCacheMu.Unlock()
@@ -1897,9 +2130,13 @@ func (r *Runner) WarmCache(ctx context.Context) (bool, error) {
 		r.warmCacheMu.Lock()
 		r.warmCacheDisabled = true
 		r.warmCacheMu.Unlock()
+		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+		if resp.StatusCode == http.StatusTooManyRequests && gate != nil {
+			gate.NoteRateLimit(warmSnap.pinnedKeyID, retryAfter)
+		}
 		return false, &apiError{
 			StatusCode: resp.StatusCode,
-			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+			RetryAfter: retryAfter,
 			Err:        fmt.Errorf("warm_cache disabled after HTTP %d", resp.StatusCode),
 		}
 	}
@@ -2032,7 +2269,13 @@ func (r *Runner) RunInteractive(ctx context.Context, in io.Reader) error {
 		if res.panicMsg != nil {
 			fmt.Fprintf(out, "✖ panic: %v\n", res.panicMsg)
 		}
-		if res.err != nil {
+		var se *StuckError
+		if errors.As(res.err, &se) && se.Resumable {
+			fmt.Fprintf(out, "⏸ %s\n", ui.Warn(se.Error()))
+			if se.Hint != "" {
+				fmt.Fprintf(out, "   %s\n", ui.Dim(se.Hint))
+			}
+		} else if res.err != nil {
 			fmt.Fprintf(out, "✖ %v\n", res.err)
 		} else {
 			fmt.Fprintf(out, "\n%s\n", res.answer)

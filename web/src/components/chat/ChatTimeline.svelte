@@ -140,9 +140,56 @@
                 <span class="div-text">{item.content}</span>
               {/if}
             </div>
+          {:else if item.kind === 'paused'}
+            <div class="msg card msg-paused" role="status">
+              <div class="paused-head">
+                <span class="pill pill-guarded">Paused</span>
+                {#if item.pauseMeta?.tool}
+                  <code class="mono paused-tool">{item.pauseMeta.tool}</code>
+                {/if}
+                {#if item.pauseMeta?.repeat}
+                  <span class="muted num">{item.pauseMeta.repeat}×</span>
+                {/if}
+              </div>
+              <div class="paused-body">{item.content}</div>
+              {#if item.pauseMeta?.hint}
+                <div class="paused-hint">{item.pauseMeta.hint}</div>
+              {/if}
+              <div class="err-acts">
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  disabled={app.turnActive}
+                  onclick={() => app.sendChat('continue')}
+                >
+                  Lanjutkan
+                </button>
+              </div>
+            </div>
           {:else if item.kind === 'error'}
-            <div class="msg card msg-err">
-              <strong>Error:</strong> {item.content}
+            {@const lastUser = [...app.timeline].reverse().find((m) => m.kind === 'user')?.content ?? ''}
+            <div class="msg card msg-err" role="alert">
+              <div class="err-body"><strong>Error:</strong> {item.content}</div>
+              <div class="err-acts">
+                {#if lastUser}
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    disabled={app.turnActive}
+                    onclick={() => app.sendChat(lastUser)}
+                  >
+                    Retry
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  disabled={app.turnActive}
+                  onclick={() => app.sendChat('continue')}
+                >
+                  Continue
+                </button>
+              </div>
             </div>
           {:else}
             <div class="msg" class:user={item.kind === 'user'} class:assistant={item.kind === 'assistant'}>
@@ -155,7 +202,7 @@
                   {item.kind === 'user' ? 'You' : 'Tether'}
                 </span>
                 {#if item.streaming}
-                  <span class="pill pill-rw">Working…</span>
+                  <span class="pill pill-rw">{app.turnActivity?.detail || 'Thinking…'}</span>
                 {/if}
               </div>
 
@@ -281,6 +328,47 @@
   .msg-err {
     border-color: var(--danger);
     color: var(--danger);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .msg-paused {
+    border-color: var(--guarded);
+    border-left: 3px solid var(--guarded);
+    background: var(--bg-elevated);
+    color: var(--text);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .paused-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .paused-tool {
+    font-size: 12px;
+    color: var(--text);
+  }
+
+  .paused-body {
+    font-size: 13px;
+    color: var(--text);
+  }
+
+  .paused-hint {
+    font-size: 12px;
+    color: var(--text-subtle);
+  }
+
+  .err-acts {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
   }
 
   .msg-head {

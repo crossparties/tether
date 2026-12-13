@@ -38,6 +38,42 @@ func SupportsCacheControl(provider, baseURL, model string) bool {
 
 type wireCacheControl struct {
 	Type string `json:"type"`
+	TTL  string `json:"ttl,omitempty"`
+}
+
+// SupportsPromptCacheKey reports whether the target provider accepts OpenAI's
+// prompt_cache_key routing-affinity field. Strict allowlist avoids HTTP 400
+// unknown-field rejections on DeepSeek, Groq, Ollama, Anthropic, and custom relays.
+func SupportsPromptCacheKey(provider, baseURL string) bool {
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	base := strings.ToLower(strings.TrimSpace(baseURL))
+	if prov == "openai" && (base == "" || strings.Contains(base, "api.openai.com") || strings.HasPrefix(base, "http://127.0.0.1") || strings.HasPrefix(base, "http://localhost")) {
+		return true
+	}
+	return strings.Contains(base, "api.openai.com")
+}
+
+// BuildPromptCacheKey computes a deterministic, ASCII-safe cache affinity key
+// scoped to (workspace, threadID) so parallel workspaces sharing 1 API key
+// route to consistent provider cache nodes.
+func BuildPromptCacheKey(workspace, threadID string) string {
+	ws := strings.TrimSpace(workspace)
+	tid := strings.TrimSpace(threadID)
+	if ws == "" && tid == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("tether:" + ws + "|" + tid))
+	return "tether-" + hex.EncodeToString(sum[:12])
+}
+
+func normalizeAnthropicCacheTTL(ttl string) string {
+	switch strings.ToLower(strings.TrimSpace(ttl)) {
+	case "1h":
+		return "1h"
+	default:
+		// Empty omits the field so Anthropic defaults to 5m ephemeral without extra write cost.
+		return ""
+	}
 }
 
 type wireContentBlock struct {
@@ -56,9 +92,14 @@ type wireMessage struct {
 }
 
 func buildWireMessages(messages []chatMessage, useCacheControl bool) any {
+	return buildWireMessagesWithTTL(messages, useCacheControl, "")
+}
+
+func buildWireMessagesWithTTL(messages []chatMessage, useCacheControl bool, cacheTTL string) any {
 	if !useCacheControl {
 		return messages
 	}
+	effTTL := normalizeAnthropicCacheTTL(cacheTTL)
 	bpIdx := -1
 	if len(messages) >= 3 {
 		for i := len(messages) - 2; i >= 1; i-- {
@@ -84,7 +125,7 @@ func buildWireMessages(messages []chatMessage, useCacheControl bool) any {
 				Text: m.Content,
 			}
 			if i == 0 || i == bpIdx {
-				block.CacheControl = &wireCacheControl{Type: "ephemeral"}
+				block.CacheControl = &wireCacheControl{Type: "ephemeral", TTL: effTTL}
 			}
 			wm.Content = []wireContentBlock{block}
 		}

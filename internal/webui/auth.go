@@ -284,10 +284,15 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	eng, run := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, run := slot.activeState()
 	resp := map[string]any{
 		"authenticated": true,
 		"csrf_token":    sess.csrfToken,
+		"workspace_id":  slot.ID,
 	}
 	if eng != nil {
 		resp["session_id"] = eng.SessionID
@@ -316,7 +321,11 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 		rawRel = "index.html"
 	}
 
-	eng, _ := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, _ := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "workspace engine unavailable")
 		return

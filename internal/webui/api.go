@@ -19,7 +19,6 @@ import (
 	"time"
 
 	tetherctx "github.com/crossparties/tether/internal/context"
-	"github.com/crossparties/tether/internal/core"
 	"github.com/crossparties/tether/internal/doctor"
 	"github.com/crossparties/tether/internal/harness"
 	"github.com/crossparties/tether/internal/mcp"
@@ -32,8 +31,12 @@ const secretMask = mcp.SecretMask
 
 // --- Auth & Health ---
 
-func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	eng, _ := s.activeState()
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, _ := slot.activeState()
 	ws := ""
 	mode := ""
 	if eng != nil {
@@ -109,9 +112,13 @@ func buildMaskedKeys(run *harness.Runner) []maskedKeyView {
 	return out
 }
 
-func (s *Server) handleSetupStatus(w http.ResponseWriter, _ *http.Request) {
-	eng, run := s.activeState()
-	reg := s.activeRegistry()
+func (s *Server) handleSetupStatus(w http.ResponseWriter, r *http.Request) {
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, run := slot.activeState()
+	reg := slot.activeRegistry()
 
 	keys := buildMaskedKeys(run)
 	hasGlobalKeys := false
@@ -172,7 +179,11 @@ func (s *Server) handleSetupStatus(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleKeysProbe(w http.ResponseWriter, r *http.Request) {
-	eng, run := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, run := slot.activeState()
 
 	var req struct {
 		Provider string `json:"provider"`
@@ -224,7 +235,11 @@ func (s *Server) handleKeysProbe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleKeysPut(w http.ResponseWriter, r *http.Request) {
-	_, run := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	_, run := slot.activeState()
 
 	var req struct {
 		Provider string                     `json:"provider"`
@@ -312,10 +327,14 @@ func (s *Server) handleKeysPut(w http.ResponseWriter, r *http.Request) {
 
 	if run != nil {
 		_ = run.ReloadKeyPool()
+		if s.keyGate != nil {
+			run.SetKeyGate(s.keyGate)
+		}
 		if strings.EqualFold(run.ProviderName(), prov) && strings.TrimSpace(req.Model) != "" {
 			_, _ = run.SwitchModel(req.Model)
 		}
 	}
+	s.reloadSiblingKeyPools(slot.ID)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
@@ -324,19 +343,24 @@ func (s *Server) handleKeysPut(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleProjectGet(w http.ResponseWriter, _ *http.Request) {
-	eng, run := s.activeState()
+func (s *Server) handleProjectGet(w http.ResponseWriter, r *http.Request) {
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, run := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
 	}
-	reg := s.activeRegistry()
+	reg := slot.activeRegistry()
 	settings, _ := eng.GetAllProjectSettings()
 	delete(settings, "api_key")
 	kbStats, _ := eng.KBStatus()
 	mode := eng.GetMode()
 
 	resp := map[string]any{
+		"workspace_id":      slot.ID,
 		"workspace":         eng.Workspace,
 		"branch":            eng.Branch,
 		"session_id":        eng.SessionID,
@@ -353,11 +377,12 @@ func (s *Server) handleProjectGet(w http.ResponseWriter, _ *http.Request) {
 		resp["pinned_key_id"] = run.PinnedKeyID()
 		resp["thread_id"] = run.ThreadID()
 	}
-	s.turnMu.Lock()
-	resp["turn_active"] = s.activeTurnCancel != nil
-	resp["active_turn_id"] = s.activeTurnID
-	s.turnMu.Unlock()
-	resp["pending_approvals"] = s.listPendingApprovals()
+	turnActive, activeTurnID, activePrompt, turnAct := slot.turnSnapshot()
+	resp["turn_active"] = turnActive
+	resp["active_turn_id"] = activeTurnID
+	resp["active_prompt"] = activePrompt
+	resp["turn_activity"] = turnAct
+	resp["pending_approvals"] = slot.listPendingApprovals()
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -382,85 +407,37 @@ func (s *Server) handleProjectOpen(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	rawPath := expandUserHome(strings.TrimSpace(req.Path))
-	if rawPath == "" {
-		writeError(w, http.StatusBadRequest, "path is required")
-		return
-	}
-	absPath, err := filepath.Abs(rawPath)
+	slot, err := s.openWorkspaceSlot(req.Path, req.Init, true)
 	if err != nil {
+		var busyErr *errAllWorkspacesBusy
+		if errors.As(err, &busyErr) {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":      busyErr.Error(),
+				"busy_slots": busyErr.BusySlots,
+				"max_slots":  busyErr.MaxSlots,
+			})
+			return
+		}
+		if strings.Contains(err.Error(), "shutting down") {
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	info, err := os.Stat(absPath)
-	if err != nil || !info.IsDir() {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("directory %q does not exist", absPath))
-		return
-	}
-
-	ws, err := core.DetectWorkspace(absPath)
-	if err != nil || ws == "" {
-		ws = absPath
-	}
-
-	s.lifecycleMu.Lock()
-	defer s.lifecycleMu.Unlock()
-
-	select {
-	case <-s.shutdownCh:
-		writeError(w, http.StatusServiceUnavailable, "server is shutting down")
-		return
-	default:
-	}
-
-	s.abortActiveChat("project switched")
-	s.closeAllTerminals()
-
-	newEng, err := core.NewEngine(ws)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, fmt.Sprintf("open workspace: %v", err))
-		return
-	}
-	if req.Init {
-		_ = newEng.EnsureGitignore()
-		_, _, _ = mount.InitIgnoreFile(ws, newEng.WriteDB())
-		for k, v := range core.DetectProjectSettings(ws) {
-			_ = newEng.SetProjectSetting(k, v)
-		}
-	}
-
-	newCfg := s.baseRunnerCfg
-	newRun := harness.NewRunner(newEng, newCfg)
-	_ = newRun.LoadThread(newEng.SessionID)
-	s.bindRunner(newRun)
-	newReg := mcp.NewClientRegistry(ws)
-
-	s.stateMu.Lock()
-	oldRun := s.runner
-	oldEng := s.engine
-	s.engine = newEng
-	s.runner = newRun
-	s.registry = newReg
-	s.ownsWorkspace = true
-	s.stateMu.Unlock()
-	s.clearAllMCPTested()
-
-	if oldRun != nil {
-		_ = oldRun.Close()
-	}
-	if oldEng != nil {
-		_ = oldEng.Close()
-	}
-
-	s.hub.Publish("mount.updated", map[string]any{"workspace": ws})
-	s.hub.Publish("plan.updated", map[string]any{"workspace": ws, "mode": newEng.GetMode()})
-	s.hub.Publish("diff.updated", map[string]any{"workspace": ws})
-
-	s.handleProjectGet(w, r)
+	// Render project response for the newly opened/focused slot.
+	reqCopy := r.Clone(r.Context())
+	reqCopy.Header = r.Header.Clone()
+	reqCopy.Header.Set("X-Tether-Workspace", slot.ID)
+	s.handleProjectGet(w, reqCopy)
 }
 
 func (s *Server) handleProjectBrowse(w http.ResponseWriter, r *http.Request) {
-	eng, _ := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, _ := slot.activeState()
 	raw := strings.TrimSpace(r.URL.Query().Get("path"))
 	if raw == "" {
 		if eng != nil && eng.Workspace != "" {
@@ -519,7 +496,11 @@ func (s *Server) handleProjectBrowse(w http.ResponseWriter, r *http.Request) {
 // --- Mounts, Files & Ignore ---
 
 func (s *Server) handleMountsList(w http.ResponseWriter, r *http.Request) {
-	eng, _ := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, _ := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -657,7 +638,11 @@ func (s *Server) handleMountsList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMountsModePatch(w http.ResponseWriter, r *http.Request) {
-	eng, _ := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, _ := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -699,7 +684,7 @@ func (s *Server) handleMountsModePatch(w http.ResponseWriter, r *http.Request) {
 			return !eng.Mount().AuthorizePath(p, mount.OpRead, "code").Allowed
 		})
 	}
-	s.hub.Publish("mount.updated", map[string]any{
+	s.hub.PublishWorkspace(slot.ID, "mount.updated", map[string]any{
 		"path":        relSlash,
 		"access_mode": req.AccessMode,
 	})
@@ -711,7 +696,11 @@ func (s *Server) handleMountsModePatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFileContent(w http.ResponseWriter, r *http.Request) {
-	eng, _ := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, _ := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -760,8 +749,12 @@ func (s *Server) handleFileContent(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleIgnoreGet(w http.ResponseWriter, _ *http.Request) {
-	eng, _ := s.activeState()
+func (s *Server) handleIgnoreGet(w http.ResponseWriter, r *http.Request) {
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, _ := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -788,7 +781,11 @@ func (s *Server) handleIgnoreGet(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleIgnorePost(w http.ResponseWriter, r *http.Request) {
-	eng, _ := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, _ := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -833,7 +830,7 @@ func (s *Server) handleIgnorePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.hub.Publish("mount.updated", map[string]any{
+	s.hub.PublishWorkspace(slot.ID, "mount.updated", map[string]any{
 		"ignore_updated": true,
 		"purged_kb":      purged,
 	})
@@ -845,7 +842,11 @@ func (s *Server) handleIgnorePost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleIgnoreTest(w http.ResponseWriter, r *http.Request) {
-	eng, _ := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, _ := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -882,7 +883,11 @@ func (s *Server) handleIgnoreTest(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleIgnoreConvertGitignore(w http.ResponseWriter, r *http.Request) {
-	eng, _ := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, _ := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -915,7 +920,7 @@ func (s *Server) handleIgnoreConvertGitignore(w http.ResponseWriter, r *http.Req
 		purged, _ = eng.ReconcileKB(func(relPath string) bool {
 			return !eng.Mount().AuthorizePath(relPath, mount.OpRead, "code").Allowed
 		})
-		s.hub.Publish("mount.updated", map[string]any{
+		s.hub.PublishWorkspace(slot.ID, "mount.updated", map[string]any{
 			"ignore_updated": true,
 			"purged_kb":      purged,
 		})
@@ -930,8 +935,12 @@ func (s *Server) handleIgnoreConvertGitignore(w http.ResponseWriter, r *http.Req
 
 // --- Chat, Threads, Approvals & Condenser ---
 
-func (s *Server) handleThreadsList(w http.ResponseWriter, _ *http.Request) {
-	eng, run := s.activeState()
+func (s *Server) handleThreadsList(w http.ResponseWriter, r *http.Request) {
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, run := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -953,6 +962,10 @@ func (s *Server) handleThreadsList(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleThreadsCreateOrSelect(w http.ResponseWriter, r *http.Request) {
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
 	var req struct {
 		ID    string `json:"id"`
 		Title string `json:"title"`
@@ -963,17 +976,14 @@ func (s *Server) handleThreadsCreateOrSelect(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	s.lifecycleMu.Lock()
-	defer s.lifecycleMu.Unlock()
-
-	s.turnMu.Lock()
-	defer s.turnMu.Unlock()
-	if s.activeTurnCancel != nil {
+	slot.turnMu.Lock()
+	defer slot.turnMu.Unlock()
+	if slot.activeTurnCancel != nil {
 		writeError(w, http.StatusConflict, errTurnAlreadyActive.Error())
 		return
 	}
 
-	eng, run := s.activeState()
+	eng, run := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -1012,7 +1022,11 @@ func (s *Server) handleThreadsCreateOrSelect(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleThreadEvents(w http.ResponseWriter, r *http.Request) {
-	eng, _ := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, _ := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -1064,6 +1078,10 @@ func stripCondensationMessages(raw string) string {
 }
 
 func (s *Server) handleChatSend(w http.ResponseWriter, r *http.Request) {
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
 	var req struct {
 		Prompt   string `json:"prompt"`
 		ThreadID string `json:"thread_id"`
@@ -1078,7 +1096,7 @@ func (s *Server) handleChatSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	turnID, err := s.startChatTurn(prompt, req.ThreadID)
+	turnID, err := slot.startChatTurn(s, prompt, req.ThreadID)
 	if err != nil {
 		if errors.Is(err, errTurnAlreadyActive) {
 			writeError(w, http.StatusConflict, err.Error())
@@ -1088,28 +1106,38 @@ func (s *Server) handleChatSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, run := s.activeState()
+	_, run := slot.activeState()
 	threadID := ""
 	if run != nil {
 		threadID = run.ThreadID()
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{
-		"accepted":  true,
-		"turn_id":   turnID,
-		"thread_id": threadID,
+		"accepted":     true,
+		"workspace_id": slot.ID,
+		"turn_id":      turnID,
+		"thread_id":    threadID,
 	})
 }
 
-func (s *Server) handleChatAbort(w http.ResponseWriter, _ *http.Request) {
-	aborted := s.abortActiveChat("aborted by user")
+func (s *Server) handleChatAbort(w http.ResponseWriter, r *http.Request) {
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	aborted := slot.abortActiveChat(s, "aborted by user")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"aborted": aborted,
+		"ok":           true,
+		"workspace_id": slot.ID,
+		"aborted":      aborted,
 	})
 }
 
 func (s *Server) handleChatBtw(w http.ResponseWriter, r *http.Request) {
-	_, run := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	_, run := slot.activeState()
 	if run == nil {
 		writeError(w, http.StatusServiceUnavailable, "runner unavailable")
 		return
@@ -1134,14 +1162,16 @@ func (s *Server) handleChatBtw(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleChatBtwPromote(w http.ResponseWriter, r *http.Request) {
-	s.turnMu.Lock()
-	active := s.activeTurnCancel != nil
-	s.turnMu.Unlock()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	active, _ := slot.turnState()
 	if active {
 		writeError(w, http.StatusConflict, errTurnAlreadyActive.Error())
 		return
 	}
-	_, run := s.activeState()
+	_, run := slot.activeState()
 	if run == nil {
 		writeError(w, http.StatusServiceUnavailable, "runner unavailable")
 		return
@@ -1162,7 +1192,11 @@ func (s *Server) handleChatBtwPromote(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleChatBtwPin(w http.ResponseWriter, r *http.Request) {
-	_, run := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	_, run := slot.activeState()
 	if run == nil {
 		writeError(w, http.StatusServiceUnavailable, "runner unavailable")
 		return
@@ -1183,19 +1217,27 @@ func (s *Server) handleChatBtwPin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleChatApprovalsList(w http.ResponseWriter, _ *http.Request) {
-	s.turnMu.Lock()
-	turnActive := s.activeTurnCancel != nil
-	turnID := s.activeTurnID
-	s.turnMu.Unlock()
+func (s *Server) handleChatApprovalsList(w http.ResponseWriter, r *http.Request) {
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	turnActive, turnID, activePrompt, turnAct := slot.turnSnapshot()
 	writeJSON(w, http.StatusOK, map[string]any{
+		"workspace_id":      slot.ID,
 		"turn_active":       turnActive,
 		"active_turn_id":    turnID,
-		"pending_approvals": s.listPendingApprovals(),
+		"active_prompt":     activePrompt,
+		"turn_activity":     turnAct,
+		"pending_approvals": slot.listPendingApprovals(),
 	})
 }
 
 func (s *Server) handleChatApproval(w http.ResponseWriter, r *http.Request) {
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
 	var req struct {
 		ID      string   `json:"id"`
 		IDs     []string `json:"ids"`
@@ -1225,13 +1267,13 @@ func (s *Server) handleChatApproval(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.approvalMu.Lock()
+	slot.approvalMu.Lock()
 	var targets []*pendingApproval
 	id := strings.TrimSpace(req.ID)
 	actorFilter := strings.TrimSpace(req.ActorID)
 
 	if req.All || (actorFilter != "" && id == "" && len(req.IDs) == 0) {
-		for _, item := range s.pendingApprovals {
+		for _, item := range slot.pendingApprovals {
 			if actorFilter != "" && !strings.EqualFold(item.ActorID, actorFilter) {
 				continue
 			}
@@ -1246,24 +1288,24 @@ func (s *Server) handleChatApproval(w http.ResponseWriter, r *http.Request) {
 			if cleanID == "" {
 				continue
 			}
-			if item, ok := s.pendingApprovals[cleanID]; ok {
+			if item, ok := slot.pendingApprovals[cleanID]; ok {
 				targets = append(targets, item)
 			}
 		}
 	} else if id != "" {
-		if item, ok := s.pendingApprovals[id]; ok {
+		if item, ok := slot.pendingApprovals[id]; ok {
 			targets = append(targets, item)
 		}
-	} else if len(s.pendingApprovals) == 1 {
-		for _, item := range s.pendingApprovals {
+	} else if len(slot.pendingApprovals) == 1 {
+		for _, item := range slot.pendingApprovals {
 			targets = append(targets, item)
 		}
 	}
 
 	for _, t := range targets {
-		delete(s.pendingApprovals, t.ID)
+		delete(slot.pendingApprovals, t.ID)
 	}
-	s.approvalMu.Unlock()
+	slot.approvalMu.Unlock()
 
 	if len(targets) == 0 {
 		writeError(w, http.StatusNotFound, "pending approval request not found")
@@ -1278,7 +1320,7 @@ func (s *Server) handleChatApproval(w http.ResponseWriter, r *http.Request) {
 		case target.replyCh <- approvalReply{verdict: v, reason: cleanReason, ok: true}:
 		default:
 		}
-		s.hub.Publish("approval.resolved", map[string]any{
+		s.hub.PublishWorkspace(slot.ID, "approval.resolved", map[string]any{
 			"id":      target.ID,
 			"verdict": verdictStr,
 			"reason":  cleanReason,
@@ -1286,23 +1328,26 @@ func (s *Server) handleChatApproval(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"id":      resolvedIDs[0],
-		"ids":     resolvedIDs,
-		"count":   len(resolvedIDs),
-		"verdict": verdictStr,
+		"ok":           true,
+		"workspace_id": slot.ID,
+		"id":           resolvedIDs[0],
+		"ids":          resolvedIDs,
+		"count":        len(resolvedIDs),
+		"verdict":      verdictStr,
 	})
 }
 
 func (s *Server) handleChatCompact(w http.ResponseWriter, r *http.Request) {
-	s.turnMu.Lock()
-	active := s.activeTurnCancel != nil
-	s.turnMu.Unlock()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	active, _ := slot.turnState()
 	if active {
 		writeError(w, http.StatusConflict, errTurnAlreadyActive.Error())
 		return
 	}
-	_, run := s.activeState()
+	_, run := slot.activeState()
 	if run == nil {
 		writeError(w, http.StatusServiceUnavailable, "runner unavailable")
 		return
@@ -1330,7 +1375,11 @@ func (s *Server) handleChatCompact(w http.ResponseWriter, r *http.Request) {
 // --- Crews ---
 
 func (s *Server) handleCrewsList(w http.ResponseWriter, r *http.Request) {
-	eng, run := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, run := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -1352,7 +1401,11 @@ func (s *Server) handleCrewsList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCrewMessages(w http.ResponseWriter, r *http.Request) {
-	eng, _ := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, _ := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -1379,7 +1432,11 @@ func (s *Server) handleCrewMessages(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCrewAbort(w http.ResponseWriter, r *http.Request) {
-	eng, run := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, run := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -1401,8 +1458,8 @@ func (s *Server) handleCrewAbort(w http.ResponseWriter, r *http.Request) {
 	} else {
 		_ = eng.Mount().ReleaseLeaseLock(id)
 		_ = eng.CloseCrewSession(id, "aborted", "aborted via Web UI")
-		s.hub.Publish("lease.updated", map[string]any{"crew_id": id, "action": "released"})
-		s.hub.Publish("crew.status", map[string]any{"crew_id": id, "status": "aborted"})
+		s.hub.PublishWorkspace(slot.ID, "lease.updated", map[string]any{"crew_id": id, "action": "released"})
+		s.hub.PublishWorkspace(slot.ID, "crew.status", map[string]any{"crew_id": id, "status": "aborted"})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
@@ -1411,7 +1468,11 @@ func (s *Server) handleCrewAbort(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCrewReleaseLock(w http.ResponseWriter, r *http.Request) {
-	eng, run := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, run := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -1431,7 +1492,7 @@ func (s *Server) handleCrewReleaseLock(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		s.hub.Publish("lease.updated", map[string]any{"crew_id": id, "action": "released"})
+		s.hub.PublishWorkspace(slot.ID, "lease.updated", map[string]any{"crew_id": id, "action": "released"})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
@@ -1441,13 +1502,17 @@ func (s *Server) handleCrewReleaseLock(w http.ResponseWriter, r *http.Request) {
 
 // --- Diffs & Safe 1-Click Undo ---
 
-func (s *Server) handleDiffsGet(w http.ResponseWriter, _ *http.Request) {
-	eng, _ := s.activeState()
+func (s *Server) handleDiffsGet(w http.ResponseWriter, r *http.Request) {
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, _ := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
 	}
-	store := s.activeSnapshotStore()
+	store := slot.snapshotStore()
 	indexes, err := store.ListIndexes()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -1622,7 +1687,15 @@ func writeUndoError(w http.ResponseWriter, err error, defaultStatus int, forceCo
 }
 
 func (s *Server) handleDiffsUndoTurn(w http.ResponseWriter, r *http.Request) {
-	eng, run := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	if active, _ := slot.turnState(); active {
+		writeError(w, http.StatusConflict, errTurnAlreadyActive.Error())
+		return
+	}
+	eng, run := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -1636,7 +1709,7 @@ func (s *Server) handleDiffsUndoTurn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	store := s.activeSnapshotStore()
+	store := slot.snapshotStore()
 	turn := strings.TrimSpace(req.Turn)
 	if turn == "" {
 		last, err := store.LastTurn()
@@ -1663,7 +1736,7 @@ func (s *Server) handleDiffsUndoTurn(w http.ResponseWriter, r *http.Request) {
 	if run != nil && len(results) > 0 {
 		run.QueueTailNotice(fmt.Sprintf("User undid turn %s via Web UI (%d file(s))", turn, len(results)))
 	}
-	s.hub.Publish("diff.updated", map[string]any{"turn": turn})
+	s.hub.PublishWorkspace(slot.ID, "diff.updated", map[string]any{"turn": turn})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"turn":    turn,
@@ -1672,7 +1745,15 @@ func (s *Server) handleDiffsUndoTurn(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDiffsUndoFile(w http.ResponseWriter, r *http.Request) {
-	eng, run := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	if active, _ := slot.turnState(); active {
+		writeError(w, http.StatusConflict, errTurnAlreadyActive.Error())
+		return
+	}
+	eng, run := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -1692,7 +1773,7 @@ func (s *Server) handleDiffsUndoFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	store := s.activeSnapshotStore()
+	store := slot.snapshotStore()
 	turn := strings.TrimSpace(req.Turn)
 	if turn == "" {
 		norm := filepath.ToSlash(filepath.Clean(relPath))
@@ -1729,7 +1810,7 @@ func (s *Server) handleDiffsUndoFile(w http.ResponseWriter, r *http.Request) {
 	if run != nil {
 		run.QueueTailNotice(fmt.Sprintf("User restored %s from snapshot turn %s via Web UI", res.Path, turn))
 	}
-	s.hub.Publish("diff.updated", map[string]any{"turn": turn, "path": res.Path})
+	s.hub.PublishWorkspace(slot.ID, "diff.updated", map[string]any{"turn": turn, "path": res.Path})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
 		"result": res,
@@ -1737,7 +1818,15 @@ func (s *Server) handleDiffsUndoFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDiffsUndoCrew(w http.ResponseWriter, r *http.Request) {
-	eng, run := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	if active, _ := slot.turnState(); active {
+		writeError(w, http.StatusConflict, errTurnAlreadyActive.Error())
+		return
+	}
+	eng, run := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -1756,7 +1845,7 @@ func (s *Server) handleDiffsUndoCrew(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	store := s.activeSnapshotStore()
+	store := slot.snapshotStore()
 	results, err := store.RestoreCrew(crewID, eng.Workspace, req.Force)
 	if err != nil {
 		writeUndoError(w, err, http.StatusInternalServerError, false, map[string]any{
@@ -1769,7 +1858,7 @@ func (s *Server) handleDiffsUndoCrew(w http.ResponseWriter, r *http.Request) {
 	if run != nil && len(results) > 0 {
 		run.QueueTailNotice(fmt.Sprintf("User undid crew %s changes (%d file(s)) via Web UI", crewID, len(results)))
 	}
-	s.hub.Publish("diff.updated", map[string]any{"crew_id": crewID})
+	s.hub.PublishWorkspace(slot.ID, "diff.updated", map[string]any{"crew_id": crewID})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"crew_id": crewID,
@@ -1779,8 +1868,12 @@ func (s *Server) handleDiffsUndoCrew(w http.ResponseWriter, r *http.Request) {
 
 // --- Plan, Todos, Tokens & Grants ---
 
-func (s *Server) handlePlanGet(w http.ResponseWriter, _ *http.Request) {
-	eng, _ := s.activeState()
+func (s *Server) handlePlanGet(w http.ResponseWriter, r *http.Request) {
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, _ := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -1798,7 +1891,11 @@ func (s *Server) handlePlanGet(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handlePlanPut(w http.ResponseWriter, r *http.Request) {
-	eng, _ := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, _ := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -1831,7 +1928,7 @@ func (s *Server) handlePlanPut(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, err.Error())
 		return
 	}
-	s.hub.Publish("plan.updated", map[string]any{
+	s.hub.PublishWorkspace(slot.ID, "plan.updated", map[string]any{
 		"bytes": len(content),
 		"mode":  eng.GetMode(),
 	})
@@ -1843,7 +1940,11 @@ func (s *Server) handlePlanPut(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePlanStartBuilding(w http.ResponseWriter, r *http.Request) {
-	_, run := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	_, run := slot.activeState()
 	if run == nil {
 		writeError(w, http.StatusServiceUnavailable, "runner unavailable")
 		return
@@ -1860,7 +1961,7 @@ func (s *Server) handlePlanStartBuilding(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.hub.Publish("plan.updated", map[string]any{
+	s.hub.PublishWorkspace(slot.ID, "plan.updated", map[string]any{
 		"mode":  res.Mode,
 		"ready": res.Ready,
 	})
@@ -1868,7 +1969,11 @@ func (s *Server) handlePlanStartBuilding(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleTodosList(w http.ResponseWriter, r *http.Request) {
-	eng, _ := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, _ := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -1884,8 +1989,12 @@ func (s *Server) handleTodosList(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleTokensGet(w http.ResponseWriter, _ *http.Request) {
-	_, run := s.activeState()
+func (s *Server) handleTokensGet(w http.ResponseWriter, r *http.Request) {
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	_, run := slot.activeState()
 	if run == nil {
 		writeError(w, http.StatusServiceUnavailable, "runner unavailable")
 		return
@@ -1918,8 +2027,12 @@ func (s *Server) handleTokensGet(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (s *Server) handleGrantsList(w http.ResponseWriter, _ *http.Request) {
-	eng, _ := s.activeState()
+func (s *Server) handleGrantsList(w http.ResponseWriter, r *http.Request) {
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, _ := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -1932,8 +2045,12 @@ func (s *Server) handleGrantsList(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"grants": grants})
 }
 
-func (s *Server) handleGrantsDelete(w http.ResponseWriter, _ *http.Request) {
-	eng, _ := s.activeState()
+func (s *Server) handleGrantsDelete(w http.ResponseWriter, r *http.Request) {
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, _ := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -1948,9 +2065,13 @@ func (s *Server) handleGrantsDelete(w http.ResponseWriter, _ *http.Request) {
 
 // --- Customize (/mcp, /skills, /memory), Settings & Doctor ---
 
-func (s *Server) handleMCPList(w http.ResponseWriter, _ *http.Request) {
-	eng, run := s.activeState()
-	reg := s.activeRegistry()
+func (s *Server) handleMCPList(w http.ResponseWriter, r *http.Request) {
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, run := slot.activeState()
+	reg := slot.activeRegistry()
 	if reg == nil {
 		writeError(w, http.StatusServiceUnavailable, "mcp registry unavailable")
 		return
@@ -1998,7 +2119,11 @@ type mcpPatchRequest struct {
 }
 
 func (s *Server) handleMCPCreate(w http.ResponseWriter, r *http.Request) {
-	reg := s.activeRegistry()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	reg := slot.activeRegistry()
 	if reg == nil {
 		writeError(w, http.StatusServiceUnavailable, "mcp registry unavailable")
 		return
@@ -2013,7 +2138,7 @@ func (s *Server) handleMCPCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Enabled {
 		fp := s.mcpConfigFingerprint(reg, req.ExternalMCPConfig, nil, false, false)
-		if !s.isMCPTested(req.Name, fp) {
+		if !slot.isMCPTested(req.Name, fp) {
 			writeError(w, http.StatusBadRequest, "test MCP server connection before enabling")
 			return
 		}
@@ -2032,7 +2157,11 @@ func (s *Server) handleMCPCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMCPPatch(w http.ResponseWriter, r *http.Request) {
-	reg := s.activeRegistry()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	reg := slot.activeRegistry()
 	if reg == nil {
 		writeError(w, http.StatusServiceUnavailable, "mcp registry unavailable")
 		return
@@ -2081,7 +2210,7 @@ func (s *Server) handleMCPPatch(w http.ResponseWriter, r *http.Request) {
 	if req.Enabled != nil {
 		nextEnabled = *req.Enabled
 	}
-	if nextEnabled && !s.isMCPTested(existing.Name, newFP) {
+	if nextEnabled && !slot.isMCPTested(existing.Name, newFP) {
 		msg := "test MCP server connection before enabling"
 		if newFP != oldFP {
 			msg = "test modified MCP server connection before enabling"
@@ -2099,17 +2228,21 @@ func (s *Server) handleMCPPatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if newFP != oldFP && !s.isMCPTested(existing.Name, newFP) {
-		s.clearMCPTested(existing.Name)
+	if newFP != oldFP && !slot.isMCPTested(existing.Name, newFP) {
+		slot.clearMCPTested(existing.Name)
 	}
-	if _, run := s.activeState(); run != nil && run.ExternalMCP() != nil {
+	if _, run := slot.activeState(); run != nil && run.ExternalMCP() != nil {
 		_ = run.ExternalMCP().Disconnect(existing.Name)
 	}
 	writeJSON(w, http.StatusOK, updated.MaskedView())
 }
 
 func (s *Server) handleMCPDelete(w http.ResponseWriter, r *http.Request) {
-	reg := s.activeRegistry()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	reg := slot.activeRegistry()
 	if reg == nil {
 		writeError(w, http.StatusServiceUnavailable, "mcp registry unavailable")
 		return
@@ -2124,15 +2257,19 @@ func (s *Server) handleMCPDelete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, err.Error())
 		return
 	}
-	s.clearMCPTested(name)
-	if _, run := s.activeState(); run != nil && run.ExternalMCP() != nil {
+	slot.clearMCPTested(name)
+	if _, run := slot.activeState(); run != nil && run.ExternalMCP() != nil {
 		_ = run.ExternalMCP().Disconnect(name)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": name})
 }
 
 func (s *Server) handleMCPTest(w http.ResponseWriter, r *http.Request) {
-	reg := s.activeRegistry()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	reg := slot.activeRegistry()
 	if reg == nil {
 		writeError(w, http.StatusServiceUnavailable, "mcp registry unavailable")
 		return
@@ -2182,13 +2319,17 @@ func (s *Server) handleMCPTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if res.OK && strings.TrimSpace(res.Name) != "" && testedFP != "" {
-		s.setMCPTested(res.Name, testedFP)
+		slot.setMCPTested(res.Name, testedFP)
 	}
 	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleMCPImport(w http.ResponseWriter, r *http.Request) {
-	reg := s.activeRegistry()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	reg := slot.activeRegistry()
 	if reg == nil {
 		writeError(w, http.StatusServiceUnavailable, "mcp registry unavailable")
 		return
@@ -2216,7 +2357,11 @@ func (s *Server) handleMCPImport(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMCPToggle(w http.ResponseWriter, r *http.Request) {
-	reg := s.activeRegistry()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	reg := slot.activeRegistry()
 	if reg == nil {
 		writeError(w, http.StatusServiceUnavailable, "mcp registry unavailable")
 		return
@@ -2246,7 +2391,7 @@ func (s *Server) handleMCPToggle(w http.ResponseWriter, r *http.Request) {
 	}
 	if nextEnabled {
 		fp := s.mcpConfigFingerprint(reg, existing, &existing, false, false)
-		if !s.isMCPTested(existing.Name, fp) {
+		if !slot.isMCPTested(existing.Name, fp) {
 			writeError(w, http.StatusBadRequest, "test MCP server connection before enabling")
 			return
 		}
@@ -2257,46 +2402,26 @@ func (s *Server) handleMCPToggle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if _, run := s.activeState(); run != nil && run.ExternalMCP() != nil {
+	if _, run := slot.activeState(); run != nil && run.ExternalMCP() != nil {
 		_ = run.ExternalMCP().Disconnect(existing.Name)
 	}
 	writeJSON(w, http.StatusOK, updated.MaskedView())
 }
 
 func (s *Server) isMCPTested(name, fingerprint string) bool {
-	key := strings.ToLower(strings.TrimSpace(name))
-	if key == "" || fingerprint == "" {
-		return false
-	}
-	s.mcpTestMu.Lock()
-	defer s.mcpTestMu.Unlock()
-	return s.testedMCP[key] == fingerprint
+	return s.defaultSlot().isMCPTested(name, fingerprint)
 }
 
 func (s *Server) setMCPTested(name, fingerprint string) {
-	key := strings.ToLower(strings.TrimSpace(name))
-	if key == "" || fingerprint == "" {
-		return
-	}
-	s.mcpTestMu.Lock()
-	s.testedMCP[key] = fingerprint
-	s.mcpTestMu.Unlock()
+	s.defaultSlot().setMCPTested(name, fingerprint)
 }
 
 func (s *Server) clearMCPTested(name string) {
-	key := strings.ToLower(strings.TrimSpace(name))
-	if key == "" {
-		return
-	}
-	s.mcpTestMu.Lock()
-	delete(s.testedMCP, key)
-	s.mcpTestMu.Unlock()
+	s.defaultSlot().clearMCPTested(name)
 }
 
 func (s *Server) clearAllMCPTested() {
-	s.mcpTestMu.Lock()
-	clear(s.testedMCP)
-	s.mcpTestMu.Unlock()
+	s.defaultSlot().clearAllMCPTested()
 }
 
 func mergeMCPPatchCandidate(existing mcp.ExternalMCPConfig, req mcpPatchRequest) mcp.ExternalMCPConfig {
@@ -2475,8 +2600,12 @@ func resolveMCPMapForFingerprint(incoming, existingRaw, existingResolved map[str
 	return out
 }
 
-func (s *Server) handleSkillsList(w http.ResponseWriter, _ *http.Request) {
-	eng, _ := s.activeState()
+func (s *Server) handleSkillsList(w http.ResponseWriter, r *http.Request) {
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, _ := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -2565,7 +2694,11 @@ func parseSkillDescription(markdown string) string {
 }
 
 func (s *Server) handleSkillsPut(w http.ResponseWriter, r *http.Request) {
-	eng, _ := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, _ := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -2616,8 +2749,12 @@ func (s *Server) handleSkillsPut(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleMemoryGet(w http.ResponseWriter, _ *http.Request) {
-	eng, _ := s.activeState()
+func (s *Server) handleMemoryGet(w http.ResponseWriter, r *http.Request) {
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, _ := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -2639,7 +2776,11 @@ func (s *Server) handleMemoryGet(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleMemoryPost(w http.ResponseWriter, r *http.Request) {
-	eng, _ := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, _ := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -2692,7 +2833,11 @@ func (s *Server) handleMemoryPost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMemoryDelete(w http.ResponseWriter, r *http.Request) {
-	eng, _ := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, _ := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -2764,8 +2909,12 @@ func readGlobalPrefs() map[string]any {
 	return prefs
 }
 
-func (s *Server) handleSettingsGet(w http.ResponseWriter, _ *http.Request) {
-	eng, run := s.activeState()
+func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, run := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -2792,7 +2941,11 @@ func (s *Server) handleSettingsGet(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
-	eng, run := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, run := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
@@ -2827,7 +2980,7 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		s.hub.Publish("plan.updated", map[string]any{"mode": nextMode})
+		s.hub.PublishWorkspace(slot.ID, "plan.updated", map[string]any{"mode": nextMode})
 	}
 
 	for k, v := range req.ProjectSettings {
@@ -2855,13 +3008,23 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		if v, ok := req.Global["warm_cache_enabled"].(bool); ok {
+			s.warmCacheEnabled.Store(v)
+		}
+		if v, ok := req.Global["max_in_flight_per_key"].(float64); ok && int(v) > 0 && s.keyGate != nil {
+			s.keyGate.SetMaxInFlight(int(v))
+		}
 	}
 
 	s.handleSettingsGet(w, r)
 }
 
 func (s *Server) handleDoctorPost(w http.ResponseWriter, r *http.Request) {
-	eng, _ := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, _ := slot.activeState()
 	if eng == nil {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return

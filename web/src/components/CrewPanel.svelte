@@ -15,6 +15,7 @@
   let prevStatus = '';
 
   const liveCrew = $derived(app.crews.find((c) => c.id === crewId) ?? crewDetail);
+  const liveActivity = $derived(app.crewActivity[crewId]);
 
   async function loadCrew() {
     if (!crewId) return;
@@ -100,6 +101,9 @@
       {#if liveCrew?.skill_name}
         <span class="pill pill-main">skill: {liveCrew.skill_name}</span>
       {/if}
+      {#if liveCrew?.status === 'active' && liveActivity?.detail}
+        <span class="pill pill-guarded">{liveActivity.detail}</span>
+      {/if}
     </div>
     <div class="crew-btns">
       <button class="btn btn-sm" onclick={loadCrew} disabled={loading}>Refresh</button>
@@ -123,7 +127,11 @@
   <div class="crew-feed pane-scroll">
     {#if messages.length === 0 && !liveStream?.content && !liveStream?.reasoning}
       <div class="empty-state">
-        {loading ? 'Loading Crew transcript…' : 'Crew session initialized; awaiting output…'}
+        {loading
+          ? 'Loading Crew transcript…'
+          : liveActivity?.detail
+            ? liveActivity.detail
+            : 'Crew session active…'}
       </div>
     {/if}
 
@@ -197,8 +205,8 @@
     margin: 0 12px;
     padding: 6px 10px;
     border-radius: var(--radius-sm);
-    background: rgba(250, 179, 135, 0.1);
-    border: 1px solid rgba(250, 179, 135, 0.35);
+    background: var(--accent-soft);
+    border: 1px solid var(--border-subtle);
     display: flex;
     align-items: center;
     gap: 8px;
@@ -206,8 +214,8 @@
     flex-wrap: wrap;
   }
   .muted {
-    color: var(--muted);
-    font-size: 11px;
+    color: var(--text-muted);
+    font-size: 12px;
   }
   .crew-feed {
     flex: 1;
@@ -235,7 +243,7 @@
   .cmsg-role {
     display: flex;
     justify-content: space-between;
-    font-size: 11px;
+    font-size: 12px;
     text-transform: uppercase;
     color: var(--crew);
     margin-bottom: 4px;

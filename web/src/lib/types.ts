@@ -12,9 +12,55 @@ export type WorkbenchTab =
 export type AccessMode = 'rw' | 'guarded' | 'ro' | 'ignored';
 export type GovernanceMode = 'code' | 'plan' | 'review';
 
+export interface TurnActivity {
+  phase: string;
+  detail?: string;
+  tool?: string;
+  started_at?: number;
+  last_activity_at?: number;
+  turn_id?: string;
+  active_prompt?: string;
+}
+
+export interface PauseMeta {
+  reason: string;
+  kind?: string;
+  tool?: string;
+  args_brief?: string;
+  repeat?: number;
+  hint?: string;
+  resumable?: boolean;
+}
+
+export interface WarmWorkspaceSummary {
+  id: string;
+  workspace: string;
+  branch?: string;
+  mode?: GovernanceMode;
+  is_default?: boolean;
+  turn_active?: boolean;
+  active_turn_id?: string;
+  active_prompt?: string;
+  turn_activity?: TurnActivity | null;
+  pending_approvals_count?: number;
+  terminals_count?: number;
+  busy?: boolean;
+  busy_reason?: string;
+  last_active_at?: string;
+}
+
+export interface WorkspacesListResponse {
+  workspaces: WarmWorkspaceSummary[];
+  default_workspace_id: string;
+  max_warm_workspaces: number;
+  max_in_flight_key?: number;
+  warm_cache_enabled?: boolean;
+}
+
 export interface AuthSession {
   authenticated: boolean;
   csrf_token: string;
+  workspace_id?: string;
   session_id?: string;
   workspace?: string;
   mode?: GovernanceMode;
@@ -98,6 +144,7 @@ export interface KBStats {
 }
 
 export interface ProjectInfo {
+  workspace_id?: string;
   workspace: string;
   branch: string;
   session_id: string;
@@ -113,6 +160,8 @@ export interface ProjectInfo {
   thread_id?: string;
   turn_active?: boolean;
   active_turn_id?: string;
+  active_prompt?: string;
+  turn_activity?: TurnActivity | null;
   pending_approvals?: PendingApproval[];
 }
 
@@ -236,13 +285,14 @@ export interface ClarificationQuestion {
 
 export interface ChatTimelineItem {
   id: string;
-  kind: 'user' | 'assistant' | 'tool' | 'notice' | 'condensation' | 'error';
+  kind: 'user' | 'assistant' | 'tool' | 'notice' | 'condensation' | 'error' | 'paused';
   role?: string;
   content: string;
   reasoning?: string;
   toolCalls?: ToolCallItem[];
   toolCallId?: string;
   noticeKind?: string;
+  pauseMeta?: PauseMeta;
   clarifications?: ClarificationQuestion[];
   streaming?: boolean;
   createdAt?: string;
@@ -250,6 +300,7 @@ export interface ChatTimelineItem {
 
 export interface PendingApproval {
   id: string;
+  workspace_id?: string;
   tool: string;
   path?: string;
   command?: string;

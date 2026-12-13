@@ -25,7 +25,7 @@ import (
 	"github.com/crossparties/tether/internal/ui"
 )
 
-const version = "0.3.0"
+const version = "0.4.0"
 
 func Main() {
 	if len(os.Args) < 2 {

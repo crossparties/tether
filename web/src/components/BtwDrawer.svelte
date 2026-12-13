@@ -6,9 +6,34 @@
   import EmptyState from './ui/EmptyState.svelte';
 
   let question = $state('');
-  let pinTopic = $state('architecture');
+  let pinTopics = $state<Record<string, string>>({});
+  let busyEntryId = $state<string | null>(null);
   let mentionQuery = $state<string | null>(null);
   let mentionIdx = $state(0);
+
+  function topicFor(id: string): string {
+    return pinTopics[id] ?? 'architecture';
+  }
+
+  async function handlePromote(id: string, q: string, a: string) {
+    if (busyEntryId !== null) return;
+    busyEntryId = id;
+    try {
+      await app.promoteBtw(q, a);
+    } finally {
+      busyEntryId = null;
+    }
+  }
+
+  async function handlePin(id: string, q: string, a: string) {
+    if (busyEntryId !== null) return;
+    busyEntryId = id;
+    try {
+      await app.pinBtw(topicFor(id), a, q);
+    } finally {
+      busyEntryId = null;
+    }
+  }
 
   const fileMatches = $derived(mentionQuery !== null ? filterMountFiles(app.mounts?.files, mentionQuery, 8) : []);
 
@@ -66,11 +91,30 @@
             {:else}
               <div class="md-body btw-a">{@html renderMarkdown(entry.answer)}</div>
               <div class="btw-actions">
-                <button type="button" class="btn btn-sm btn-crew" onclick={() => app.promoteBtw(entry.question, entry.answer)}>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-crew"
+                  disabled={busyEntryId !== null}
+                  onclick={() => handlePromote(entry.id, entry.question, entry.answer)}
+                >
                   Promote to Main
                 </button>
-                <input class="input topic-in" type="text" aria-label="Decision topic" bind:value={pinTopic} placeholder="Topic" />
-                <button type="button" class="btn btn-sm btn-warn" onclick={() => app.pinBtw(pinTopic, entry.answer, entry.question)}>
+                <input
+                  class="input topic-in"
+                  type="text"
+                  aria-label="Decision topic"
+                  value={topicFor(entry.id)}
+                  oninput={(e) => {
+                    pinTopics = { ...pinTopics, [entry.id]: (e.currentTarget as HTMLInputElement).value };
+                  }}
+                  placeholder="Topic"
+                />
+                <button
+                  type="button"
+                  class="btn btn-sm btn-warn"
+                  disabled={busyEntryId !== null}
+                  onclick={() => handlePin(entry.id, entry.question, entry.answer)}
+                >
                   Pin as Decision
                 </button>
               </div>

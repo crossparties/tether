@@ -415,8 +415,14 @@
         ariaLabel="File views"
         compact={true}
         onchange={(id) => {
-          app.filesSubView = id as 'mounted' | 'unmounted' | 'ignore';
-          if (id === 'ignore') loadIgnore();
+          const next = id as 'mounted' | 'unmounted' | 'ignore';
+          if (app.filesSubView === 'ignore' && next !== 'ignore' && ignoreDirty) {
+            if (!window.confirm('You have unsaved .tether/ignore changes. Leave without saving?')) {
+              return;
+            }
+          }
+          app.filesSubView = next;
+          if (next === 'ignore' && !ignoreDirty) loadIgnore();
         }}
       />
     </div>
@@ -443,7 +449,10 @@
               <button type="button" class="btn btn-sm btn-crew" onclick={runSimulate} disabled={simBusy}>
                 {simBusy ? 'Testing…' : 'Test Impact'}
               </button>
-              <button type="button" class="btn btn-sm btn-primary" onclick={saveIgnore} disabled={savingIgnore}>
+              {#if ignoreDirty}
+                <span class="pill pill-warn">Unsaved</span>
+              {/if}
+              <button type="button" class="btn btn-sm btn-primary" onclick={saveIgnore} disabled={savingIgnore || !ignoreDirty}>
                 {savingIgnore ? 'Saving…' : 'Save Rules'}
               </button>
             </div>

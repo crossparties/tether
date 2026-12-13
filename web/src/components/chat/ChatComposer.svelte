@@ -212,7 +212,17 @@
       <div class="comp-actions">
         <span class="muted">
           {#if app.turnActive}
-            Agent is working — sending now queues a follow-up
+            <span class="live-status" class:stalled={Boolean(app.stallWarning)} title={app.activePrompt || undefined}>
+              {#if app.activePrompt}
+                <strong class="live-prompt">Running: “{app.activePrompt.length > 64 ? app.activePrompt.slice(0, 63) + '…' : app.activePrompt}”</strong>
+              {/if}
+              {#if app.stallWarning}
+                <span class="live-warn"> · {app.stallWarning}</span>
+              {:else if app.turnActivity?.detail}
+                <span class="live-act"> · {app.turnActivity.detail}</span>
+              {/if}
+              <span class="live-hint"> — sending now queues a follow-up</span>
+            </span>
           {:else}
             <code>@file</code> · <code>/plan</code> · <code>/undo</code> · <code>Enter</code> to send
           {/if}
@@ -357,5 +367,28 @@
   .muted {
     color: var(--text-muted);
     font-size: 12px;
+  }
+
+  .live-status {
+    display: inline;
+    color: var(--text-subtle);
+  }
+
+  .live-prompt {
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .live-act {
+    color: var(--accent);
+  }
+
+  .live-warn {
+    color: var(--guarded);
+    font-weight: 600;
+  }
+
+  .live-hint {
+    color: var(--text-muted);
   }
 </style>

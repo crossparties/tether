@@ -48,8 +48,15 @@
     }
   }
 
+  function shortName(p: string): string {
+    const clean = p.replace(/\/+$/, '');
+    const parts = clean.split('/');
+    return parts[parts.length - 1] || p;
+  }
+
   $effect(() => {
     if (app.projectPickerOpen) {
+      void app.refreshWorkspaces();
       browse(app.project?.workspace ?? '');
     }
   });
@@ -63,6 +70,45 @@
   focusFirstSelector=".pp-path-input"
   onclose={close}
 >
+  {#if app.warmWorkspaces.length > 1 || app.warmWorkspaces.some((w) => (w.pending_approvals_count ?? 0) > 0)}
+    <div class="warm-strip" aria-label="Active workspaces">
+      <span class="warm-label">Active ({app.warmWorkspaces.length})</span>
+      <div class="warm-list">
+        {#each app.warmWorkspaces as ws (ws.id)}
+          <button
+            type="button"
+            class="warm-pill"
+            class:current={ws.id === app.workspaceId}
+            disabled={opening || ws.id === app.workspaceId}
+            title={ws.turn_active
+              ? `${ws.workspace}${ws.active_prompt ? `\nPrompt: ${ws.active_prompt}` : ''}${ws.turn_activity?.detail ? `\nAction: ${ws.turn_activity.detail}` : ''}`
+              : ws.workspace}
+            onclick={() => openDir(ws.workspace)}
+          >
+            <span class="mono">{shortName(ws.workspace)}</span>
+            {#if (ws.pending_approvals_count ?? 0) > 0}
+              <span class="pill pill-warn">{ws.pending_approvals_count} approval</span>
+            {:else if ws.turn_active}
+              <span class="pill pill-main">
+                {ws.turn_activity?.detail
+                  ? ws.turn_activity.detail.length > 28
+                    ? ws.turn_activity.detail.slice(0, 27) + '…'
+                    : ws.turn_activity.detail
+                  : ws.active_prompt
+                    ? ws.active_prompt.length > 28
+                      ? ws.active_prompt.slice(0, 27) + '…'
+                      : ws.active_prompt
+                    : 'running'}
+              </span>
+            {:else if ws.id === app.workspaceId}
+              <span class="pill">current</span>
+            {/if}
+          </button>
+        {/each}
+      </div>
+    </div>
+  {/if}
+
   <form
     class="path-bar"
     onsubmit={(e) => {
@@ -131,6 +177,50 @@
 </ModalDialog>
 
 <style>
+  .warm-strip {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    margin-bottom: 10px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    flex-wrap: wrap;
+  }
+
+  .warm-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .warm-list {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    flex: 1;
+  }
+
+  .warm-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-panel);
+    color: var(--text);
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .warm-pill.current {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    cursor: default;
+  }
+
   .path-bar {
     display: flex;
     gap: 6px;

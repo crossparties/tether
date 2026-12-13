@@ -336,10 +336,12 @@ type NegativeCapEntry struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
-// KeyHealthCache persists probe results and negative capability blocks (no raw secrets).
+// KeyHealthCache persists probe results, negative capability blocks, and transient
+// cooldowns across Tether processes (no raw secrets).
 type KeyHealthCache struct {
-	Keys    map[string]KeyHealthEntry   `json:"keys"`
-	NegCaps map[string]NegativeCapEntry `json:"negative_capabilities"`
+	Keys      map[string]KeyHealthEntry   `json:"keys"`
+	NegCaps   map[string]NegativeCapEntry `json:"negative_capabilities"`
+	Cooldowns map[string]time.Time        `json:"cooldowns,omitempty"`
 }
 
 // KeyPool manages multi-key selection, startup 0-token probing, negative capability
@@ -350,6 +352,7 @@ type KeyPool struct {
 	client           *http.Client
 	candidates       []KeyCandidate
 	health           KeyHealthCache
+	healthMtime      time.Time
 	cooldowns        map[string]time.Time
 	meta             map[string]core.APIKeyMeta
 	pinnedKeyID      string
@@ -358,6 +361,7 @@ type KeyPool struct {
 	cooldownDefault  time.Duration
 	lastBypassedRank bool
 	persistHealth    bool
+	keyGate          *KeyGate
 }
 
 // NewKeyPool loads all credentials from credentials.json, cached probe health from
@@ -415,8 +419,9 @@ func newKeyPoolBase(engine *core.Engine, client *http.Client, cands []KeyCandida
 		cooldownDefault: defaultCooldownDur,
 		persistHealth:   persistHealth,
 		health: KeyHealthCache{
-			Keys:    make(map[string]KeyHealthEntry),
-			NegCaps: make(map[string]NegativeCapEntry),
+			Keys:      make(map[string]KeyHealthEntry),
+			NegCaps:   make(map[string]NegativeCapEntry),
+			Cooldowns: make(map[string]time.Time),
 		},
 	}
 	if engine != nil {
@@ -511,14 +516,45 @@ func (p *KeyPool) ReloadFromDisk() error {
 	return nil
 }
 
-func (p *KeyPool) loadHealthFromDisk() {
-	data, err := os.ReadFile(keyHealthPath())
+func keyHealthLockPath() string {
+	return keyHealthPath() + ".lock"
+}
+
+// acquireHealthLock obtains a pure-Go cross-process lockfile with stale eviction.
+func acquireHealthLock(lockPath string) func() {
+	dir := filepath.Dir(lockPath)
+	_ = os.MkdirAll(dir, 0700)
+	deadline := time.Now().Add(250 * time.Millisecond)
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err == nil {
+			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			_ = f.Close()
+			return func() { _ = os.Remove(lockPath) }
+		}
+		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > 5*time.Second {
+			_ = os.Remove(lockPath)
+			continue
+		}
+		if time.Now().After(deadline) {
+			return func() {}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func readHealthFile(path string) (KeyHealthCache, time.Time, bool) {
+	info, err := os.Stat(path)
 	if err != nil {
-		return
+		return KeyHealthCache{}, time.Time{}, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return KeyHealthCache{}, time.Time{}, false
 	}
 	var cache KeyHealthCache
 	if err := json.Unmarshal(data, &cache); err != nil {
-		return
+		return KeyHealthCache{}, time.Time{}, false
 	}
 	if cache.Keys == nil {
 		cache.Keys = make(map[string]KeyHealthEntry)
@@ -526,14 +562,118 @@ func (p *KeyPool) loadHealthFromDisk() {
 	if cache.NegCaps == nil {
 		cache.NegCaps = make(map[string]NegativeCapEntry)
 	}
-	p.health = cache
+	if cache.Cooldowns == nil {
+		cache.Cooldowns = make(map[string]time.Time)
+	}
+	return cache, info.ModTime(), true
+}
+
+func (p *KeyPool) mergeHealthLocked(incoming KeyHealthCache, now time.Time) {
+	if p.health.Keys == nil {
+		p.health.Keys = make(map[string]KeyHealthEntry)
+	}
+	if p.health.NegCaps == nil {
+		p.health.NegCaps = make(map[string]NegativeCapEntry)
+	}
+	if p.health.Cooldowns == nil {
+		p.health.Cooldowns = make(map[string]time.Time)
+	}
+	for k, v := range incoming.Keys {
+		cur, ok := p.health.Keys[k]
+		if !ok || v.CheckedAt.After(cur.CheckedAt) {
+			p.health.Keys[k] = v
+		}
+	}
+	for k, v := range incoming.NegCaps {
+		cur, ok := p.health.NegCaps[k]
+		if !ok || v.BlockedAt.After(cur.BlockedAt) {
+			p.health.NegCaps[k] = v
+		}
+	}
+	for k, until := range incoming.Cooldowns {
+		if !now.Before(until) {
+			continue
+		}
+		if cur, ok := p.cooldowns[k]; !ok || until.After(cur) {
+			p.cooldowns[k] = until
+		}
+		if cur, ok := p.health.Cooldowns[k]; !ok || until.After(cur) {
+			p.health.Cooldowns[k] = until
+		}
+	}
+}
+
+func (p *KeyPool) loadHealthFromDisk() {
+	cache, mtime, ok := readHealthFile(keyHealthPath())
+	if !ok {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.mergeHealthLocked(cache, time.Now())
+	p.healthMtime = mtime
+}
+
+func (p *KeyPool) syncHealthFromDiskLocked(now time.Time) {
+	if !p.persistHealth {
+		return
+	}
+	path := keyHealthPath()
+	info, err := os.Stat(path)
+	if err != nil || !info.ModTime().After(p.healthMtime) {
+		return
+	}
+	cache, mtime, ok := readHealthFile(path)
+	if !ok {
+		return
+	}
+	p.mergeHealthLocked(cache, now)
+	p.healthMtime = mtime
 }
 
 func (p *KeyPool) saveHealthLocked() {
 	if !p.persistHealth {
 		return
 	}
-	_ = mcp.WriteSecureJSON(keyHealthPath(), p.health)
+	path := keyHealthPath()
+	unlock := acquireHealthLock(keyHealthLockPath())
+	defer unlock()
+
+	now := time.Now()
+	if diskCache, _, ok := readHealthFile(path); ok {
+		p.mergeHealthLocked(diskCache, now)
+	}
+	// Prune expired cooldowns before persisting so the file stays compact.
+	for k, until := range p.health.Cooldowns {
+		if !now.Before(until) {
+			delete(p.health.Cooldowns, k)
+		}
+	}
+	if err := mcp.WriteSecureJSON(path, p.health); err == nil {
+		if info, statErr := os.Stat(path); statErr == nil {
+			p.healthMtime = info.ModTime()
+		}
+	}
+}
+
+// SetKeyGate attaches a shared KeyGate so cooldown marks propagate immediately.
+func (p *KeyPool) SetKeyGate(g *KeyGate) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.keyGate = g
+	p.mu.Unlock()
+}
+
+// KeyGate returns the KeyGate attached to this pool, if any.
+func (p *KeyPool) KeyGate() *KeyGate {
+	if p == nil {
+		return nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.keyGate
 }
 
 func negCapKey(keyID, model string) string {
@@ -578,17 +718,55 @@ func (p *KeyPool) IsCapabilityBlocked(keyID, model string) bool {
 	return true
 }
 
-// MarkCooldown temporarily puts keyID on cooldown after a transient error (429/503/timeout).
+// MarkCooldown temporarily puts keyID on cooldown after a transient error (429/503/timeout)
+// and syncs it to disk so parallel Tether processes share rate-limit awareness.
 func (p *KeyPool) MarkCooldown(keyID string, d time.Duration) {
 	if strings.TrimSpace(keyID) == "" {
 		return
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if d <= 0 {
 		d = p.cooldownDefault
 	}
-	p.cooldowns[keyID] = time.Now().Add(d)
+	until := time.Now().Add(d)
+	if prev, ok := p.cooldowns[keyID]; !ok || until.After(prev) {
+		p.cooldowns[keyID] = until
+	}
+	if p.health.Cooldowns == nil {
+		p.health.Cooldowns = make(map[string]time.Time)
+	}
+	if prev, ok := p.health.Cooldowns[keyID]; !ok || until.After(prev) {
+		p.health.Cooldowns[keyID] = until
+	}
+	gate := p.keyGate
+	p.saveHealthLocked()
+	p.mu.Unlock()
+
+	if gate != nil {
+		gate.NoteRateLimit(keyID, d)
+	}
+}
+
+// CooldownRemaining returns the remaining cooldown duration for keyID,
+// syncing newer cross-process cooldowns from disk when present.
+func (p *KeyPool) CooldownRemaining(keyID string) time.Duration {
+	if p == nil || strings.TrimSpace(keyID) == "" {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	p.syncHealthFromDiskLocked(now)
+	until, ok := p.cooldowns[keyID]
+	if !ok {
+		return 0
+	}
+	rem := until.Sub(now)
+	if rem <= 0 {
+		delete(p.cooldowns, keyID)
+		return 0
+	}
+	return rem
 }
 
 // MarkUnhealthy marks keyID unhealthy in key_health.json for ProbeTTL after auth/quota failure.
@@ -1024,6 +1202,7 @@ func (p *KeyPool) Rank1Candidate(preferredProvider, targetModel string) (KeyCand
 func (p *KeyPool) SelectFailoverKey(failedKeyID, failedProvider, targetModel string, preferSameProvider bool) (KeyCandidate, bool) {
 	p.mu.Lock()
 	now := time.Now()
+	p.syncHealthFromDiskLocked(now)
 	failedProv := strings.ToLower(strings.TrimSpace(failedProvider))
 
 	var sameProv []KeyCandidate
@@ -1080,6 +1259,90 @@ func (p *KeyPool) SelectFailoverKey(failedKeyID, failedProvider, targetModel str
 		_ = eng.SetPinnedKeyID(chosen.Entry.ID)
 	}
 	return chosen, true
+}
+
+// SelectSameProviderFailoverKey strictly selects another enabled, healthy, non-cooldown key
+// on the SAME provider as failedProvider. Unlike SelectFailoverKey, it NEVER falls through
+// to a different provider, preserving server-side KV prompt-cache prefixes during transient 429s.
+func (p *KeyPool) SelectSameProviderFailoverKey(failedKeyID, failedProvider, targetModel string) (KeyCandidate, bool) {
+	p.mu.Lock()
+	now := time.Now()
+	p.syncHealthFromDiskLocked(now)
+	failedProv := strings.ToLower(strings.TrimSpace(failedProvider))
+	if failedProv == "" {
+		p.mu.Unlock()
+		return KeyCandidate{}, false
+	}
+
+	var sameProv []KeyCandidate
+	for _, c := range p.candidates {
+		if c.Entry.ID == failedKeyID || !strings.EqualFold(c.Provider, failedProv) {
+			continue
+		}
+		checkModel := targetModel
+		if checkModel == "" {
+			checkModel = c.EffectiveModel()
+		}
+		if !p.isCandidateUsableLocked(c, checkModel, now) {
+			continue
+		}
+		sameProv = append(sameProv, c)
+	}
+	if len(sameProv) == 0 {
+		p.mu.Unlock()
+		return KeyCandidate{}, false
+	}
+	if len(sameProv) == 1 {
+		p.lastBypassedRank = true
+	} else {
+		p.lastBypassedRank = false
+		p.sortCandidatesLocked(sameProv, now)
+	}
+	chosen := sameProv[0]
+	p.pinnedKeyID = chosen.Entry.ID
+	eng := p.engine
+	p.mu.Unlock()
+
+	if eng != nil {
+		_ = eng.SetPinnedKeyID(chosen.Entry.ID)
+	}
+	return chosen, true
+}
+
+// SelectCrossProviderFailoverKeyNonSticky picks a healthy backup key on another provider
+// without overwriting the session's persisted pinned_key_id. Used only when opt-in
+// AllowCrossProviderOn429 is explicitly enabled after same-provider backoff is exhausted.
+func (p *KeyPool) SelectCrossProviderFailoverKeyNonSticky(failedKeyID, failedProvider, targetModel string) (KeyCandidate, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	p.syncHealthFromDiskLocked(now)
+	failedProv := strings.ToLower(strings.TrimSpace(failedProvider))
+
+	var otherProv []KeyCandidate
+	for _, c := range p.candidates {
+		if c.Entry.ID == failedKeyID {
+			continue
+		}
+		if failedProv != "" && strings.EqualFold(c.Provider, failedProv) {
+			continue
+		}
+		checkModel := c.EffectiveModel()
+		if !p.isCandidateUsableLocked(c, checkModel, now) {
+			continue
+		}
+		otherProv = append(otherProv, c)
+	}
+	if len(otherProv) == 0 {
+		return KeyCandidate{}, false
+	}
+	if len(otherProv) == 1 {
+		p.lastBypassedRank = true
+	} else {
+		p.lastBypassedRank = false
+		p.sortCandidatesLocked(otherProv, now)
+	}
+	return otherProv[0], true
 }
 
 // RecordSuccess updates non-secret latency, error rate, and cache hit telemetry in SQLite api_keys_meta.

@@ -263,6 +263,7 @@ func (r *Runner) ClearHistory() {
 	r.lastPromptMode = ""
 	r.lastTodoDigest = ""
 	r.pendingTailNotices = nil
+	r.resetStuckStreakLocked()
 	r.mu.Unlock()
 }
 
