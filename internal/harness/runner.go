@@ -37,6 +37,8 @@ const (
 
 // Config holds Universal API Harness settings
 type Config struct {
+	Version                 string
+	Runtime                 string // web | tui | repl | cli
 	Provider                string
 	BaseURL                 string
 	APIKey                  string

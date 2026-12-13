@@ -10,6 +10,7 @@ import (
 	"time"
 
 	tetherctx "github.com/crossparties/tether/internal/context"
+	"github.com/crossparties/tether/internal/core"
 	"github.com/crossparties/tether/internal/mcp"
 	"github.com/crossparties/tether/internal/safety"
 	"github.com/crossparties/tether/internal/ui"
@@ -408,7 +409,11 @@ func (r *Runner) RunSideChat(ctx context.Context, question string) (string, erro
 	expandedQ := r.expandAtMentions(question)
 
 	var sysB strings.Builder
-	sysB.WriteString("You are answering an isolated, read-only /btw side-chat question inside Tether. Be concise and technical. Never modify files or state.")
+	btwVer := strings.TrimSpace(r.cfg.Version)
+	if btwVer == "" {
+		btwVer = core.AppVersion
+	}
+	fmt.Fprintf(&sysB, "You are answering an isolated, read-only /btw side-chat question inside Tether v%s. Be concise and technical. Never modify files or state.", btwVer)
 	if mainSnap != "" {
 		sysB.WriteString("\n\n<main_context_snapshot read_only=\"true\">\n")
 		sysB.WriteString(mainSnap)

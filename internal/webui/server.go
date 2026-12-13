@@ -120,7 +120,7 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	ver := strings.TrimSpace(cfg.Version)
 	if ver == "" {
-		ver = "0.4.0"
+		ver = core.AppVersion
 	}
 
 	maxWarm := cfg.MaxWarmWorkspaces
@@ -142,6 +142,12 @@ func NewServer(cfg Config) (*Server, error) {
 
 	baseCfg := cfg.RunnerConfig
 	baseCfg.SharedKeyGate = gate
+	if strings.TrimSpace(baseCfg.Version) == "" {
+		baseCfg.Version = ver
+	}
+	if strings.TrimSpace(baseCfg.Runtime) == "" {
+		baseCfg.Runtime = "web"
+	}
 
 	run := cfg.Runner
 	if run == nil {

@@ -139,9 +139,18 @@ func buildWireMessagesWithTTL(messages []chatMessage, useCacheControl bool, cach
 func (r *Runner) buildFrozenTier0to3Head() (string, map[string]bool) {
 	var b strings.Builder
 
-	// Tier 0: Immutable base instructions & substrate protocol.
-	b.WriteString("You are Tether, a local-first autonomous coding agent. Be concise, direct, and technical. Avoid filler.\n\n")
+	// Tier 0: Immutable base instructions, runtime identity & substrate protocol.
+	ver := strings.TrimSpace(r.cfg.Version)
+	if ver == "" {
+		ver = core.AppVersion
+	}
+	runtimeLabel := strings.TrimSpace(r.cfg.Runtime)
+	if runtimeLabel == "" {
+		runtimeLabel = "cli"
+	}
+	fmt.Fprintf(&b, "You are Tether v%s (runtime: %s), a local-first autonomous coding agent. Be concise, direct, and technical. Avoid filler.\n\n", ver, runtimeLabel)
 	b.WriteString("## Tier 0: Tether Substrate Protocol\n")
+	b.WriteString("- You already know your own identity and version above; never invoke the `tether` CLI recursively via `run_command` to inspect yourself or mutate the active session.\n")
 	b.WriteString("- Never use shell/python commands to read or mutate .tether/session.db or .tether/cache.db.\n")
 	b.WriteString("- Always use Tether core tools (`read_file`, `write_file`, `edit_file`, `glob`, `grep`, `run_command`, `kb_search`, `todo_manage`, `mode_set`, `decision_add`).\n")
 	b.WriteString("- Dynamic mode transitions, updated todos, undo notices, and focused symbol deltas arrive in per-turn tail reminders.\n")

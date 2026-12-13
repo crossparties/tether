@@ -298,3 +298,27 @@ func TestMessageCrewStuckDetectionAbortsAndReleasesLease(t *testing.T) {
 		t.Fatalf("expected all leases to be released after Crew stuck_detection, active=%+v err=%v", active, lerr)
 	}
 }
+
+func TestRunnerTier0SelfIdentityVersionRuntimeAndAntiRecursion(t *testing.T) {
+	t.Setenv("TETHER_CONFIG_DIR", t.TempDir())
+	ws := t.TempDir()
+	eng, err := core.NewEngine(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	r := NewRunner(eng, Config{
+		Version: core.AppVersion,
+		Runtime: "web",
+		Out:     &bytes.Buffer{},
+	})
+	head, _ := r.ensureFrozenHead()
+	wantIdentity := "You are Tether v" + core.AppVersion + " (runtime: web)"
+	if !strings.Contains(head, wantIdentity) {
+		t.Fatalf("expected Tier 0 system prompt to contain %q, got:\n%s", wantIdentity, head)
+	}
+	if !strings.Contains(head, "never invoke the `tether` CLI recursively") {
+		t.Fatalf("expected Tier 0 system prompt to contain anti-recursion rule, got:\n%s", head)
+	}
+}

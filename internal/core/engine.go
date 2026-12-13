@@ -82,6 +82,9 @@ func DetectGitBranch(workspace string) string {
 	return "default"
 }
 
+// AppVersion is the single Go source of truth for the running Tether release version.
+const AppVersion = "0.4.0"
+
 // SchemaVersion tracks the database schema version for fast-path startup.
 // Bump this whenever the migrate() schema gains a table: migrate() exits early
 // when PRAGMA user_version >= SchemaVersion, so a new CREATE TABLE without a

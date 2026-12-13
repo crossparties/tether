@@ -22,6 +22,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/crossparties/tether/internal/core"
 )
 
 const (
@@ -620,7 +622,7 @@ func (c *externalClient) initialize(ctx context.Context) error {
 		"capabilities":    map[string]any{},
 		"clientInfo": map[string]any{
 			"name":    "tether",
-			"version": "0.4.0",
+			"version": core.AppVersion,
 		},
 	}
 	if _, err := c.transport.call(ctx, "initialize", params); err != nil {
