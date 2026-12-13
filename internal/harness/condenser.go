@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	defaultCondenseRatio     = 0.72
-	defaultCondenseMaxEvents = 40
-	defaultCondenseKeepTail  = 4
+	defaultCondenseRatio         = 0.72
+	defaultCondenseMaxEvents     = 160
+	defaultCondenseEventMinRatio = 0.35
+	defaultCondenseKeepTail      = 4
 )
 
 // CondenserConfig controls EpisodicCondenser's dual-threshold triggers.
@@ -22,6 +23,7 @@ type CondenserConfig struct {
 	ContextWindowTokens int
 	ThresholdRatio      float64
 	MaxEvents           int
+	ExplicitMaxEvents   bool
 	KeepTailMessages    int
 }
 
@@ -68,10 +70,12 @@ func (r *Runner) condenserConfig() CondenserConfig {
 	}
 	if cfgMaxEv > 0 {
 		cc.MaxEvents = cfgMaxEv
+		cc.ExplicitMaxEvents = true
 	} else if eng != nil {
 		if v, err := eng.GetProjectSetting("condense_max_events"); err == nil && v != "" {
 			if n, perr := strconv.Atoi(v); perr == nil && n > 0 {
 				cc.MaxEvents = n
+				cc.ExplicitMaxEvents = true
 			}
 		}
 	}
@@ -108,14 +112,17 @@ func (r *Runner) ShouldCondense(messages []chatMessage) (bool, string) {
 		return true, fmt.Sprintf("estimated_tokens=%d >= %.2f*%d (%d)", estTokens, cc.ThresholdRatio, cc.ContextWindowTokens, tokLimit)
 	}
 	if cc.MaxEvents > 0 && eventCount >= cc.MaxEvents {
-		return true, fmt.Sprintf("event_count=%d >= max_events=%d", eventCount, cc.MaxEvents)
+		minTokForEvent := int(float64(cc.ContextWindowTokens) * defaultCondenseEventMinRatio)
+		if cc.ExplicitMaxEvents || minTokForEvent <= 0 || estTokens >= minTokForEvent {
+			return true, fmt.Sprintf("event_count=%d >= max_events=%d", eventCount, cc.MaxEvents)
+		}
 	}
 	return false, ""
 }
 
 // ShouldCondenseMidTurn checks whether an active multi-step turn needs mid-turn
-// condensation. Unlike between-turn ShouldCondense, it avoids wiping out an active
-// investigation every 40 raw tool messages (~10 steps) when token pressure is still low.
+// condensation. Token pressure (72%) is the primary trigger; the event-count safety
+// net avoids wiping out active investigations and KV-cache prefixes while token pressure is low.
 func (r *Runner) ShouldCondenseMidTurn(messages []chatMessage) (bool, string) {
 	if len(messages) <= 2 {
 		return false, ""
@@ -130,9 +137,12 @@ func (r *Runner) ShouldCondenseMidTurn(messages []chatMessage) (bool, string) {
 	if tokLimit > 0 && estTokens >= tokLimit {
 		return true, fmt.Sprintf("estimated_tokens=%d >= %.2f*%d (%d)", estTokens, cc.ThresholdRatio, cc.ContextWindowTokens, tokLimit)
 	}
-	midTurnMaxEvents := max(cc.MaxEvents*3, 120)
+	midTurnMaxEvents := max(cc.MaxEvents*2, 240)
 	if cc.MaxEvents > 0 && eventCount >= midTurnMaxEvents {
-		return true, fmt.Sprintf("event_count=%d >= mid_turn_max_events=%d", eventCount, midTurnMaxEvents)
+		minTokForEvent := int(float64(cc.ContextWindowTokens) * defaultCondenseEventMinRatio)
+		if cc.ExplicitMaxEvents || minTokForEvent <= 0 || estTokens >= minTokForEvent {
+			return true, fmt.Sprintf("event_count=%d >= mid_turn_max_events=%d", eventCount, midTurnMaxEvents)
+		}
 	}
 	return false, ""
 }

@@ -322,3 +322,32 @@ func TestRunnerTier0SelfIdentityVersionRuntimeAndAntiRecursion(t *testing.T) {
 		t.Fatalf("expected Tier 0 system prompt to contain anti-recursion rule, got:\n%s", head)
 	}
 }
+
+func TestCondenserDefaultDoesNotTriggerAtLowTokenPressure(t *testing.T) {
+	t.Setenv("TETHER_CONFIG_DIR", t.TempDir())
+	ws := t.TempDir()
+	eng, err := core.NewEngine(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	r := NewRunner(eng, Config{Out: &bytes.Buffer{}})
+	msgs := []chatMessage{{Role: "system", Content: "sys"}}
+	// 80 lightweight events (~10% of 128k window) must NOT prematurely burn KV-cache.
+	for i := 0; i < 40; i++ {
+		msgs = append(msgs,
+			chatMessage{Role: "user", Content: "check file"},
+			chatMessage{Role: "assistant", Content: "looks good"},
+		)
+	}
+	if should, why := r.ShouldCondense(msgs); should {
+		t.Fatalf("expected default condenser NOT to trigger at low token pressure (80 small msgs), got reason=%q", why)
+	}
+
+	// Explicit CondenseMaxEvents override must still be respected.
+	rExplicit := NewRunner(eng, Config{CondenseMaxEvents: 6, Out: &bytes.Buffer{}})
+	if should, _ := rExplicit.ShouldCondense(msgs[:8]); !should {
+		t.Fatalf("expected explicit CondenseMaxEvents=6 to trigger condensation")
+	}
+}

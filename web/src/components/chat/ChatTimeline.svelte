@@ -127,13 +127,21 @@
           </details>
         {:else}
           {@const item = entry.item}
-          {#if item.kind === 'notice' || item.kind === 'condensation'}
+          {#if item.kind === 'condensation'}
+            <details class="condense-card">
+              <summary class="condense-sum">
+                <span class="pill pill-main">{item.noticeKind || 'Context compacted'}</span>
+                {#if item.content}
+                  <span class="condense-hint">Show summary</span>
+                {/if}
+              </summary>
+              {#if item.content}
+                <div class="condense-body md-body">{@html renderMarkdown(item.content)}</div>
+              {/if}
+            </details>
+          {:else if item.kind === 'notice'}
             <div class="divider-badge">
-              <span
-                class="pill"
-                class:pill-main={item.kind === 'condensation'}
-                class:pill-guarded={item.kind === 'notice'}
-              >
+              <span class="pill pill-guarded">
                 {item.noticeKind}
               </span>
               {#if item.content}
@@ -438,6 +446,40 @@
     display: flex;
     flex-wrap: wrap;
     gap: 5px;
+  }
+
+  .condense-card {
+    padding: 5px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-panel);
+    border: 1px dashed var(--border-subtle);
+    font-size: 12px;
+    color: var(--text-subtle);
+  }
+
+  .condense-sum {
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    list-style: none;
+  }
+
+  .condense-sum::-webkit-details-marker {
+    display: none;
+  }
+
+  .condense-hint {
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .condense-body {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle);
+    font-size: 12.5px;
+    color: var(--text);
   }
 
   .divider-badge {
