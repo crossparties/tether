@@ -124,7 +124,14 @@
       </div>
 
       <div class="subbar-right">
-        <button type="button" class="btn btn-sm" onclick={() => app.compactNow()}>Compact</button>
+        <button
+          type="button"
+          class="btn btn-sm"
+          disabled={app.compacting || app.turnActive}
+          onclick={() => app.compactNow()}
+        >
+          {app.compacting ? 'Compacting…' : 'Compact'}
+        </button>
         <button type="button" class="btn btn-sm btn-warn" onclick={() => (app.btwOpen = !app.btwOpen)}>/btw</button>
       </div>
     </div>

@@ -23,7 +23,7 @@
 
   let contextWindow = $state('128000');
   let condenseRatio = $state('0.72');
-  let condenseMaxEvents = $state('40');
+  let condenseMaxEvents = $state('');
   let maxSteps = $state('0');
   let delegateCriticalDefault = $state(false);
   let saving = $state(false);
@@ -41,7 +41,7 @@
     if (setRes) {
       contextWindow = setRes.project_settings?.context_window ?? String(setRes.context_window ?? 128000);
       condenseRatio = setRes.project_settings?.condense_threshold_ratio ?? '0.72';
-      condenseMaxEvents = setRes.project_settings?.condense_max_events ?? '40';
+      condenseMaxEvents = setRes.project_settings?.condense_max_events ?? '';
       maxSteps = setRes.project_settings?.max_steps ?? '0';
       delegateCriticalDefault =
         Boolean(setRes.global?.delegate_critical_default) ||
@@ -64,7 +64,7 @@
           project_settings: {
             context_window: contextWindow,
             condense_threshold_ratio: condenseRatio,
-            condense_max_events: condenseMaxEvents,
+            condense_max_events: condenseMaxEvents.trim(),
             max_steps: maxSteps,
             delegate_critical: delegateCriticalDefault ? 'true' : 'false',
           },
@@ -297,8 +297,15 @@
 
               <div class="frow2">
                 <label class="field">
-                  <span>Compact After Uncondensed Events</span>
-                  <input class="input num" type="number" min="10" max="200" bind:value={condenseMaxEvents} />
+                  <span>Event Safety Net (blank = auto 160 @ ≥35% window)</span>
+                  <input
+                    class="input num"
+                    type="number"
+                    min="10"
+                    max="500"
+                    placeholder="160 (auto)"
+                    bind:value={condenseMaxEvents}
+                  />
                 </label>
                 <label class="field">
                   <span>Max Steps per Turn (0 = Unlimited)</span>

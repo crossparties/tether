@@ -2,22 +2,11 @@
   import { app } from '../../lib/store.svelte';
   import EmptyState from '../ui/EmptyState.svelte';
 
-  let compacting = $state(false);
-
   const mainM = $derived(app.tokens?.main);
   const ctxWin = $derived(app.tokens?.context_window || 128000);
   const pressurePct = $derived(Math.min(100, Math.round((mainM?.context_pressure ?? 0) * 1000) / 10));
   const cachePct = $derived(Math.min(100, Math.round((mainM?.cache_hit_ratio ?? 0) * 1000) / 10));
   const entries = $derived(app.tokens?.entries ?? []);
-
-  async function compact() {
-    compacting = true;
-    try {
-      await app.compactNow();
-    } finally {
-      compacting = false;
-    }
-  }
 </script>
 
 <div class="usage-tab pane-scroll">
@@ -29,8 +18,12 @@
       </div>
       <div class="meter-right">
         <span class="num big">{pressurePct}%</span>
-        <button class="btn btn-sm btn-warn" disabled={compacting} onclick={compact}>
-          {compacting ? 'Compacting…' : 'Compact Now'}
+        <button
+          class="btn btn-sm btn-warn"
+          disabled={app.compacting || app.turnActive}
+          onclick={() => app.compactNow()}
+        >
+          {app.compacting ? 'Compacting…' : 'Compact Now'}
         </button>
       </div>
     </div>

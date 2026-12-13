@@ -54,7 +54,7 @@ function parseEventToTimeline(ev: ConversationEvent): ChatTimelineItem | null {
       id: `ev-${ev.id}`,
       kind: 'condensation',
       content: summary,
-      noticeKind: `Context compacted (${count} messages summarized)`,
+      noticeKind: `Context compacted · ${count} messages summarized`,
       createdAt: ev.created_at,
     };
   }
@@ -130,6 +130,7 @@ class TetherStore {
   activeThreadId = $state('');
   timeline = $state<ChatTimelineItem[]>([]);
   turnActive = $state(false);
+  compacting = $state(false);
   activeTurnId = $state('');
   activePrompt = $state('');
   turnActivity = $state<TurnActivity | null>(null);
@@ -887,13 +888,22 @@ class TetherStore {
   }
 
   async compactNow() {
+    if (this.compacting) return;
+    if (this.turnActive) {
+      this.notify('Finish or stop the active turn before compacting.', 'warn');
+      return;
+    }
+    this.compacting = true;
     try {
       const res = await apiFetch<{ condensed: boolean; condensed_count: number; remaining_count: number; reason?: string }>(
         '/api/v1/chat/compact',
         { method: 'POST', body: JSON.stringify({ force: true }) }
       );
       if (res.condensed) {
-        this.notify(`Condensed ${res.condensed_count} events (${res.remaining_count} remaining)`, 'success');
+        this.notify(
+          `Context compacted — ${res.condensed_count} older messages summarized (${res.remaining_count} kept)`,
+          'success'
+        );
         await this.refreshTokens();
         if (this.activeThreadId) await this.loadThreadEvents(this.activeThreadId, true);
       } else {
@@ -901,6 +911,8 @@ class TetherStore {
       }
     } catch (err) {
       this.notify(err instanceof Error ? err.message : 'Compaction failed', 'error');
+    } finally {
+      this.compacting = false;
     }
   }
 
@@ -1325,16 +1337,28 @@ class TetherStore {
     }
 
     es.addEventListener('condenser.ran', async (ev) => {
-      const d = safeJSON<{ reason?: string; condensed_count?: number; remaining_count?: number; summary?: string }>(ev.data);
-      this.timeline = [
-        ...this.timeline,
-        {
-          id: `condense-${++this.timelineSeq}`,
-          kind: 'condensation',
-          noticeKind: `Context compacted (${d?.condensed_count ?? 0} → ${d?.remaining_count ?? 0} messages)`,
-          content: d?.summary ?? '',
-        },
-      ];
+      const d = safeJSON<{
+        workspace_id?: string;
+        reason?: string;
+        condensed_count?: number;
+        remaining_count?: number;
+        summary?: string;
+      }>(ev.data);
+      if (!matchesWS(d)) return;
+      const summaryText = d?.summary ?? '';
+      const label = `Context compacted · ${d?.condensed_count ?? 0} messages summarized`;
+      const last = this.timeline[this.timeline.length - 1];
+      if (!(last?.kind === 'condensation' && last.content === summaryText)) {
+        this.timeline = [
+          ...this.timeline,
+          {
+            id: `condense-${++this.timelineSeq}`,
+            kind: 'condensation',
+            noticeKind: label,
+            content: summaryText,
+          },
+        ];
+      }
       await this.refreshTokens();
     });
 

@@ -130,9 +130,13 @@
           {#if item.kind === 'condensation'}
             <details class="condense-card">
               <summary class="condense-sum">
-                <span class="pill pill-main">{item.noticeKind || 'Context compacted'}</span>
+                <span class="condense-chev" aria-hidden="true">
+                  <Icon name="chevron-right" size={13} />
+                </span>
+                <span class="condense-label">{item.noticeKind || 'Context compacted'}</span>
                 {#if item.content}
-                  <span class="condense-hint">Show summary</span>
+                  <span class="condense-toggle-open">Show summary</span>
+                  <span class="condense-toggle-close">Hide summary</span>
                 {/if}
               </summary>
               {#if item.content}
@@ -449,10 +453,10 @@
   }
 
   .condense-card {
-    padding: 5px 10px;
+    padding: 4px 10px;
     border-radius: var(--radius-sm);
     background: var(--bg-panel);
-    border: 1px dashed var(--border-subtle);
+    border: 1px solid var(--border-subtle);
     font-size: 12px;
     color: var(--text-subtle);
   }
@@ -461,23 +465,59 @@
     cursor: pointer;
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     list-style: none;
+    border-radius: 4px;
+    padding: 2px 0;
+  }
+
+  .condense-sum:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
   .condense-sum::-webkit-details-marker {
     display: none;
   }
 
-  .condense-hint {
+  .condense-chev {
+    display: inline-flex;
+    align-items: center;
+    color: var(--text-muted);
+    transition: transform var(--transition-fast);
+  }
+
+  .condense-card[open] .condense-chev {
+    transform: rotate(90deg);
+  }
+
+  .condense-label {
+    color: var(--text-subtle);
+    font-weight: 500;
+  }
+
+  .condense-toggle-open,
+  .condense-toggle-close {
+    margin-left: auto;
     font-size: 12px;
     color: var(--text-muted);
+  }
+
+  .condense-toggle-close,
+  .condense-card[open] .condense-toggle-open {
+    display: none;
+  }
+
+  .condense-card[open] .condense-toggle-close {
+    display: inline;
   }
 
   .condense-body {
     margin-top: 8px;
     padding-top: 8px;
     border-top: 1px solid var(--border-subtle);
+    max-height: 280px;
+    overflow-y: auto;
     font-size: 12.5px;
     color: var(--text);
   }
