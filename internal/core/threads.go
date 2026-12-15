@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/crossparties/tether/internal/pagination"
 	"github.com/google/uuid"
 )
 
@@ -110,39 +111,53 @@ func (e *Engine) GetThread(id string) (ConversationThread, error) {
 
 // ListThreads returns persisted threads ordered newest-updated first.
 func (e *Engine) ListThreads(limit int) ([]ConversationThread, error) {
-	if e == nil || e.readDB == nil {
-		return nil, fmt.Errorf("engine is closed")
+	page, err := e.ListThreadsPage(pagination.OffsetRequest{Limit: limit, Offset: 0})
+	if err != nil {
+		return nil, err
 	}
-	if limit <= 0 {
-		limit = 50
+	return page.Items, nil
+}
+
+// ListThreadsPage returns offset-paginated threads ordered newest-updated first.
+func (e *Engine) ListThreadsPage(req pagination.OffsetRequest) (pagination.OffsetPage[ConversationThread], error) {
+	if e == nil || e.readDB == nil {
+		return pagination.OffsetPage[ConversationThread]{}, fmt.Errorf("engine is closed")
+	}
+	req = pagination.NormalizeOffsetRequest(req, 50, 200)
+	var total int
+	if err := e.readDB.QueryRow(`SELECT COUNT(*) FROM conversation_threads`).Scan(&total); err != nil {
+		return pagination.OffsetPage[ConversationThread]{}, err
 	}
 	rows, err := e.readDB.Query(`
 		SELECT id, workspace, git_branch, title, mode, pinned_key_id,
 		       COALESCE(created_at, ''), COALESCE(updated_at, '')
 		FROM conversation_threads
-		ORDER BY updated_at DESC, created_at DESC
-		LIMIT ?
-	`, limit)
+		ORDER BY updated_at DESC, created_at DESC, id DESC
+		LIMIT ? OFFSET ?
+	`, req.Limit, req.Offset)
 	if err != nil {
-		return nil, err
+		return pagination.OffsetPage[ConversationThread]{}, err
 	}
 	defer rows.Close()
 
-	var out []ConversationThread
+	out := make([]ConversationThread, 0)
 	for rows.Next() {
 		var t ConversationThread
 		if err := rows.Scan(
 			&t.ID, &t.Workspace, &t.GitBranch, &t.Title, &t.Mode, &t.PinnedKeyID,
 			&t.CreatedAt, &t.UpdatedAt,
 		); err != nil {
-			return nil, err
+			return pagination.OffsetPage[ConversationThread]{}, err
 		}
 		out = append(out, t)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return pagination.OffsetPage[ConversationThread]{}, err
 	}
-	return out, nil
+	return pagination.OffsetPage[ConversationThread]{
+		Items: out,
+		Meta:  pagination.NewOffsetMeta(total, req.Limit, req.Offset, len(out)),
+	}, nil
 }
 
 // UpdateThreadTitle updates a thread's title.
@@ -278,6 +293,85 @@ func (e *Engine) ListThreadEvents(threadID string, limit int) ([]ConversationEve
 // ListThreadEventsForActor returns events belonging to main (crew_id == "") or a specific crewID.
 func (e *Engine) ListThreadEventsForActor(threadID, crewID string, limit int) ([]ConversationEvent, error) {
 	return e.queryThreadEvents(strings.TrimSpace(threadID), strings.TrimSpace(crewID), true, limit)
+}
+
+// ListThreadEventsPage returns backward cursor-paginated events for main (crewID == "")
+// or a specific crewID, ordered chronologically (seq ASC).
+func (e *Engine) ListThreadEventsPage(threadID, crewID string, req pagination.CursorRequest) (pagination.CursorPage[ConversationEvent], error) {
+	if e == nil || e.readDB == nil {
+		return pagination.CursorPage[ConversationEvent]{}, fmt.Errorf("engine is closed")
+	}
+	threadID = strings.TrimSpace(threadID)
+	crewID = strings.TrimSpace(crewID)
+	if threadID == "" {
+		threadID = e.SessionID
+	}
+	req = pagination.NormalizeCursorRequest(req, 80, 500)
+
+	var total int
+	if err := e.readDB.QueryRow(`
+		SELECT COUNT(*)
+		FROM conversation_events
+		WHERE thread_id = ? AND crew_id = ?
+	`, threadID, crewID).Scan(&total); err != nil {
+		return pagination.CursorPage[ConversationEvent]{}, err
+	}
+
+	var rows *sql.Rows
+	var err error
+	fetchLimit := req.Limit + 1
+	if req.BeforeSeq > 0 {
+		rows, err = e.readDB.Query(`
+			SELECT id, thread_id, crew_id, seq, role, usage_id, payload_json, token_est, COALESCE(created_at, '')
+			FROM conversation_events
+			WHERE thread_id = ? AND crew_id = ? AND seq < ?
+			ORDER BY seq DESC, id DESC
+			LIMIT ?
+		`, threadID, crewID, req.BeforeSeq, fetchLimit)
+	} else {
+		rows, err = e.readDB.Query(`
+			SELECT id, thread_id, crew_id, seq, role, usage_id, payload_json, token_est, COALESCE(created_at, '')
+			FROM conversation_events
+			WHERE thread_id = ? AND crew_id = ?
+			ORDER BY seq DESC, id DESC
+			LIMIT ?
+		`, threadID, crewID, fetchLimit)
+	}
+	if err != nil {
+		return pagination.CursorPage[ConversationEvent]{}, err
+	}
+	defer rows.Close()
+
+	out := make([]ConversationEvent, 0, req.Limit)
+	for rows.Next() {
+		var ev ConversationEvent
+		if err := rows.Scan(
+			&ev.ID, &ev.ThreadID, &ev.CrewID, &ev.Seq, &ev.Role,
+			&ev.UsageID, &ev.PayloadJSON, &ev.TokenEst, &ev.CreatedAt,
+		); err != nil {
+			return pagination.CursorPage[ConversationEvent]{}, err
+		}
+		out = append(out, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return pagination.CursorPage[ConversationEvent]{}, err
+	}
+
+	hasMore := len(out) > req.Limit
+	if hasMore {
+		out = out[:req.Limit]
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	oldestSeq := 0
+	if len(out) > 0 {
+		oldestSeq = out[0].Seq
+	}
+	return pagination.CursorPage[ConversationEvent]{
+		Items: out,
+		Meta:  pagination.BuildCursorMeta(total, req.Limit, req.BeforeSeq, oldestSeq, hasMore),
+	}, nil
 }
 
 func (e *Engine) queryThreadEvents(threadID, crewID string, filterCrew bool, limit int) ([]ConversationEvent, error) {

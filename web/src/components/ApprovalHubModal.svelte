@@ -1,5 +1,12 @@
 <script lang="ts">
   import { apiFetch } from '../lib/api';
+  import {
+    buildOffsetQuery,
+    emptyOffsetMeta,
+    mergeUniqueByKey,
+    refreshWindowLimit,
+    type OffsetPageMeta,
+  } from '../lib/pagination';
   import { isDestructiveCommandText } from '../lib/safety';
   import { app } from '../lib/store.svelte';
   import type { ApprovalGrant, CrewSession, PendingApproval } from '../lib/types';
@@ -9,11 +16,14 @@
   import DiffCodeBlock from './ui/DiffCodeBlock.svelte';
   import EmptyState from './ui/EmptyState.svelte';
   import ModalDialog from './ui/ModalDialog.svelte';
+  import PaginationBar from './ui/PaginationBar.svelte';
 
   let expandedIds = $state<Record<string, boolean>>({});
   let batchReason = $state('');
   let busy = $state(false);
   let grants = $state<ApprovalGrant[]>([]);
+  let grantsPage = $state<OffsetPageMeta>(emptyOffsetMeta(30));
+  let grantsLoadingMore = $state(false);
   let showGrants = $state(false);
 
   const activeCrews = $derived(app.crews.filter((c) => c.status === 'active'));
@@ -96,8 +106,31 @@
   }
 
   async function loadGrants() {
-    const res = await apiFetch<{ grants: ApprovalGrant[] }>('/api/v1/grants').catch(() => null);
-    if (res) grants = res.grants ?? [];
+    const limit = refreshWindowLimit(grants.length, 30, 200);
+    const res = await apiFetch<{ grants: ApprovalGrant[]; page?: OffsetPageMeta }>(
+      `/api/v1/grants${buildOffsetQuery({ limit, offset: 0 })}`
+    ).catch(() => null);
+    if (res) {
+      grants = res.grants ?? [];
+      grantsPage = res.page ?? { total: grants.length, limit, offset: 0, has_more: false };
+    }
+  }
+
+  async function loadMoreGrants() {
+    if (grantsLoadingMore || !grantsPage.has_more) return;
+    grantsLoadingMore = true;
+    try {
+      const offset = grants.length;
+      const res = await apiFetch<{ grants: ApprovalGrant[]; page?: OffsetPageMeta }>(
+        `/api/v1/grants${buildOffsetQuery({ limit: 30, offset })}`
+      ).catch(() => null);
+      if (res) {
+        grants = mergeUniqueByKey(grants, res.grants ?? [], (g) => g.id);
+        grantsPage = res.page ?? { total: grants.length, limit: 30, offset, has_more: false };
+      }
+    } finally {
+      grantsLoadingMore = false;
+    }
   }
 
   async function revokeAllGrants() {
@@ -262,7 +295,7 @@
 
     <div class="section-block">
       <div class="sec-head">
-        <strong>Crew Workers &amp; File Leases ({app.crews.length})</strong>
+        <strong>Crew Workers &amp; File Leases ({app.crewsPage.total || app.crews.length})</strong>
         <span class="muted">Inspect a Crew transcript, release file locks, or abort a worker.</span>
       </div>
 
@@ -321,13 +354,21 @@
             </div>
           {/each}
         </div>
+        <PaginationBar
+          itemLabel="crews"
+          loaded={app.crews.length}
+          total={app.crewsPage.total}
+          hasMore={app.crewsPage.has_more}
+          loading={app.crewsLoadingMore}
+          onload={() => app.loadMoreCrews()}
+        />
       {/if}
     </div>
 
     {#if showGrants}
       <div class="section-block">
         <div class="sec-head">
-          <strong>Active Standing Session Grants ({grants.length})</strong>
+          <strong>Active Standing Session Grants ({grantsPage.total || grants.length})</strong>
           {#if grants.length > 0}
             <button type="button" class="btn btn-sm btn-danger" onclick={revokeAllGrants}>Revoke All Grants</button>
           {/if}
@@ -344,6 +385,14 @@
               </div>
             {/each}
           </div>
+          <PaginationBar
+            itemLabel="grants"
+            loaded={grants.length}
+            total={grantsPage.total}
+            hasMore={grantsPage.has_more}
+            loading={grantsLoadingMore}
+            onload={loadMoreGrants}
+          />
         {/if}
       </div>
     {/if}

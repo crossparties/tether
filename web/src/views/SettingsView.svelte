@@ -5,7 +5,15 @@
   import ModelsKeysPanel from '../components/settings/ModelsKeysPanel.svelte';
   import SkillsSettingsPanel from '../components/settings/SkillsSettingsPanel.svelte';
   import EmptyState from '../components/ui/EmptyState.svelte';
+  import PaginationBar from '../components/ui/PaginationBar.svelte';
   import { apiFetch } from '../lib/api';
+  import {
+    buildOffsetQuery,
+    emptyOffsetMeta,
+    mergeUniqueByKey,
+    refreshWindowLimit,
+    type OffsetPageMeta,
+  } from '../lib/pagination';
   import { app } from '../lib/store.svelte';
   import type { ApprovalGrant, DoctorReport, SettingsResponse, SettingsTab } from '../lib/types';
 
@@ -30,13 +38,18 @@
   let initBusy = $state(false);
 
   let grants = $state<ApprovalGrant[]>([]);
+  let grantsPage = $state<OffsetPageMeta>(emptyOffsetMeta(30));
+  let grantsLoadingMore = $state(false);
   let doctorReport = $state<DoctorReport | null>(null);
   let doctorBusy = $state(false);
 
   async function loadAll() {
+    const grantLimit = refreshWindowLimit(grants.length, 30, 200);
     const [setRes, grantsRes] = await Promise.all([
       apiFetch<SettingsResponse>('/api/v1/settings').catch(() => null),
-      apiFetch<{ grants: ApprovalGrant[] }>('/api/v1/grants').catch(() => null),
+      apiFetch<{ grants: ApprovalGrant[]; page?: OffsetPageMeta }>(
+        `/api/v1/grants${buildOffsetQuery({ limit: grantLimit, offset: 0 })}`
+      ).catch(() => null),
     ]);
     if (setRes) {
       contextWindow = setRes.project_settings?.context_window ?? String(setRes.context_window ?? 128000);
@@ -49,6 +62,24 @@
     }
     if (grantsRes) {
       grants = grantsRes.grants ?? [];
+      grantsPage = grantsRes.page ?? { total: grants.length, limit: grantLimit, offset: 0, has_more: false };
+    }
+  }
+
+  async function loadMoreGrants() {
+    if (grantsLoadingMore || !grantsPage.has_more) return;
+    grantsLoadingMore = true;
+    try {
+      const offset = grants.length;
+      const res = await apiFetch<{ grants: ApprovalGrant[]; page?: OffsetPageMeta }>(
+        `/api/v1/grants${buildOffsetQuery({ limit: 30, offset })}`
+      ).catch(() => null);
+      if (res) {
+        grants = mergeUniqueByKey(grants, res.grants ?? [], (g) => g.id);
+        grantsPage = res.page ?? { total: grants.length, limit: 30, offset, has_more: false };
+      }
+    } finally {
+      grantsLoadingMore = false;
     }
   }
 
@@ -265,7 +296,7 @@
                   <p class="muted">Folders or tools granted "Approve for Folder" or "Session" access.</p>
                 </div>
                 <button type="button" class="btn btn-sm btn-danger" onclick={revokeGrants} disabled={grants.length === 0}>
-                  Revoke All ({grants.length})
+                  Revoke All ({grantsPage.total || grants.length})
                 </button>
               </div>
               {#if grants.length === 0}
@@ -279,6 +310,14 @@
                     </div>
                   {/each}
                 </div>
+                <PaginationBar
+                  itemLabel="grants"
+                  loaded={grants.length}
+                  total={grantsPage.total}
+                  hasMore={grantsPage.has_more}
+                  loading={grantsLoadingMore}
+                  onload={loadMoreGrants}
+                />
               {/if}
             </section>
 

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	tetherctx "github.com/crossparties/tether/internal/context"
 	"github.com/crossparties/tether/internal/core"
 	"github.com/crossparties/tether/internal/harness"
 	"github.com/crossparties/tether/internal/mcp"
@@ -93,8 +94,173 @@ type WorkspaceSlot struct {
 	mcpTestMu sync.Mutex
 	testedMCP map[string]string
 
+	mountCacheMu      sync.Mutex
+	mountCacheBuiltAt time.Time
+	mountCacheMounted []mountedFileView
+	mountCacheHidden  []mountedFileView
+	mountCacheLeases  []mount.LeaseInfo
+
 	lastActiveMu sync.Mutex
 	lastActiveAt time.Time
+}
+
+const mountCacheTTL = 3 * time.Second
+
+type mountedFileView struct {
+	RelPath        string           `json:"rel_path"`
+	Ext            string           `json:"ext"`
+	SizeBytes      int64            `json:"size_bytes"`
+	SizeHuman      string           `json:"size_human"`
+	AccessMode     mount.AccessMode `json:"access_mode"`
+	Source         string           `json:"source"`
+	MatchedPattern string           `json:"matched_pattern,omitempty"`
+	Reason         string           `json:"reason,omitempty"`
+	IsBuiltin      bool             `json:"is_builtin,omitempty"`
+	LeaseCrewID    string           `json:"lease_crew_id,omitempty"`
+	LeaseExpiresAt string           `json:"lease_expires_at,omitempty"`
+}
+
+func (slot *WorkspaceSlot) invalidateMountCache() {
+	if slot == nil {
+		return
+	}
+	slot.mountCacheMu.Lock()
+	slot.mountCacheBuiltAt = time.Time{}
+	slot.mountCacheMounted = nil
+	slot.mountCacheHidden = nil
+	slot.mountCacheLeases = nil
+	slot.mountCacheMu.Unlock()
+}
+
+func (slot *WorkspaceSlot) cachedMountWalk(eng *core.Engine, forceRefresh bool) ([]mountedFileView, []mountedFileView, []mount.LeaseInfo) {
+	if slot != nil && !forceRefresh {
+		slot.mountCacheMu.Lock()
+		if !slot.mountCacheBuiltAt.IsZero() && time.Since(slot.mountCacheBuiltAt) < mountCacheTTL {
+			mounted := slot.mountCacheMounted
+			hidden := slot.mountCacheHidden
+			leases := slot.mountCacheLeases
+			slot.mountCacheMu.Unlock()
+			return mounted, hidden, leases
+		}
+		slot.mountCacheMu.Unlock()
+	}
+
+	m := eng.Mount()
+	leases, _ := m.ListActiveLeases()
+	leaseByPath := make(map[string]mount.LeaseInfo)
+	for _, l := range leases {
+		for _, f := range l.Files {
+			leaseByPath[f] = l
+		}
+	}
+
+	mountedItems := make([]mountedFileView, 0, 64)
+	unmountedItems := make([]mountedFileView, 0, 16)
+
+	absRoot := m.Workspace()
+	_ = filepath.WalkDir(absRoot, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if path != absRoot && (name == ".git" || name == ".tether" || name == ".ssh" || mount.IsDefaultSkipDirName(name)) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		rel, rerr := filepath.Rel(absRoot, path)
+		if rerr != nil {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		if mount.IsInternalSubstrateRel(relSlash) {
+			return nil
+		}
+
+		var sizeBytes int64
+		if fi, serr := d.Info(); serr == nil {
+			sizeBytes = fi.Size()
+		}
+		ext := strings.ToLower(filepath.Ext(name))
+		if ext == "" {
+			ext = name
+		}
+
+		dec := m.AuthorizePath(relSlash, mount.OpRead, "code")
+		if dec.Allowed && !dec.IsDir {
+			mode := dec.AccessMode
+			if mode == "" {
+				mode = mount.AccessRW
+			}
+			source := "default"
+			if _, ok := m.GetMountedMode(relSlash); ok {
+				source = "manual"
+			} else if mount.IsPolicyConfigRel(relSlash) {
+				mode = mount.AccessGuarded
+				source = "builtin"
+			}
+			item := mountedFileView{
+				RelPath:    relSlash,
+				Ext:        ext,
+				SizeBytes:  sizeBytes,
+				SizeHuman:  tetherctx.FormatByteSize(sizeBytes),
+				AccessMode: mode,
+				Source:     source,
+			}
+			if l, ok := leaseByPath[relSlash]; ok {
+				item.LeaseCrewID = l.CrewID
+				item.LeaseExpiresAt = l.ExpiresAt.Format(time.RFC3339)
+			}
+			mountedItems = append(mountedItems, item)
+			return nil
+		}
+
+		unmountSource := "tetherignore"
+		if dec.IsBuiltin {
+			unmountSource = "auto-secret"
+		} else if ov, ok := m.GetMountedMode(relSlash); ok && ov == mount.AccessIgnored {
+			unmountSource = "manual"
+		}
+		unmountedItems = append(unmountedItems, mountedFileView{
+			RelPath:        relSlash,
+			Ext:            ext,
+			SizeBytes:      sizeBytes,
+			SizeHuman:      tetherctx.FormatByteSize(sizeBytes),
+			AccessMode:     mount.AccessIgnored,
+			Source:         unmountSource,
+			MatchedPattern: dec.MatchedPattern,
+			Reason:         dec.Reason,
+			IsBuiltin:      dec.IsBuiltin,
+		})
+		return nil
+	})
+
+	sort.Slice(mountedItems, func(i, j int) bool {
+		return mountedItems[i].RelPath < mountedItems[j].RelPath
+	})
+	sort.Slice(unmountedItems, func(i, j int) bool {
+		return unmountedItems[i].RelPath < unmountedItems[j].RelPath
+	})
+
+	if slot != nil {
+		slot.mountCacheMu.Lock()
+		slot.mountCacheBuiltAt = time.Now()
+		slot.mountCacheMounted = mountedItems
+		slot.mountCacheHidden = unmountedItems
+		slot.mountCacheLeases = leases
+		slot.mountCacheMu.Unlock()
+	}
+	return mountedItems, unmountedItems, leases
 }
 
 func newWorkspaceSlot(eng *core.Engine, run *harness.Runner, reg *mcp.ClientRegistry, owns bool) *WorkspaceSlot {
@@ -204,6 +370,25 @@ func (slot *WorkspaceSlot) updateActivity(s *Server, act harness.TurnActivity) {
 			act.StartedAt = now
 		}
 	}
+	// Preserve turn-level dispatch metadata across sub-phase updates within the same turn.
+	if act.Step == 0 && slot.activeTurnActivity.Step > 0 {
+		act.Step = slot.activeTurnActivity.Step
+	}
+	if act.PromptPreview == "" && slot.activeTurnActivity.PromptPreview != "" {
+		act.PromptPreview = slot.activeTurnActivity.PromptPreview
+	}
+	if act.MessageCount == 0 && slot.activeTurnActivity.MessageCount > 0 {
+		act.MessageCount = slot.activeTurnActivity.MessageCount
+	}
+	if act.EstTokens == 0 && slot.activeTurnActivity.EstTokens > 0 {
+		act.EstTokens = slot.activeTurnActivity.EstTokens
+	}
+	if act.Provider == "" && slot.activeTurnActivity.Provider != "" {
+		act.Provider = slot.activeTurnActivity.Provider
+	}
+	if act.Model == "" && slot.activeTurnActivity.Model != "" {
+		act.Model = slot.activeTurnActivity.Model
+	}
 	slot.activeTurnActivity = act
 	turnID := slot.activeTurnID
 	activePrompt := slot.activeTurnPrompt
@@ -223,6 +408,13 @@ func (slot *WorkspaceSlot) updateActivity(s *Server, act harness.TurnActivity) {
 		"phase":            act.Phase,
 		"detail":           act.Detail,
 		"tool":             act.Tool,
+		"provider":         act.Provider,
+		"model":            act.Model,
+		"step":             act.Step,
+		"message_count":    act.MessageCount,
+		"est_tokens":       act.EstTokens,
+		"prompt_preview":   act.PromptPreview,
+		"channel":          act.Channel,
 		"started_at":       act.StartedAt,
 		"last_activity_at": act.LastActivityAt,
 	})
@@ -720,12 +912,18 @@ func (slot *WorkspaceSlot) startChatTurn(s *Server, prompt, threadID string) (st
 				"error":     err.Error(),
 			})
 		} else {
-			s.hub.PublishWorkspace(slot.ID, "chat.done", map[string]any{
+			donePayload := map[string]any{
 				"thread_id": activeThread,
 				"turn_id":   turnID,
 				"reply":     reply,
-			})
+			}
+			if run != nil {
+				donePayload["provider"] = run.ProviderName()
+				donePayload["model"] = run.ModelName()
+			}
+			s.hub.PublishWorkspace(slot.ID, "chat.done", donePayload)
 		}
+		slot.invalidateMountCache()
 		s.hub.PublishWorkspace(slot.ID, "diff.updated", map[string]any{"thread_id": activeThread})
 		s.hub.PublishWorkspace(slot.ID, "todo.updated", map[string]any{"thread_id": activeThread})
 	}()

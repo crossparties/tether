@@ -7,6 +7,18 @@ import {
   withWorkspaceQuery,
 } from './api';
 import { extractClarificationQuestions } from './markdown';
+import { stripInternalTurnContext } from './timeline';
+import {
+  buildCursorQuery,
+  buildOffsetQuery,
+  emptyCursorMeta,
+  emptyOffsetMeta,
+  mergeUniqueByKey,
+  prependUniqueByKey,
+  refreshWindowLimit,
+  type CursorPageMeta,
+  type OffsetPageMeta,
+} from './pagination';
 import type {
   AccessMode,
   AppView,
@@ -21,6 +33,7 @@ import type {
   MountsListResponse,
   PauseMeta,
   PendingApproval,
+  ProcessDisplayMode,
   ProjectInfo,
   SettingsResponse,
   SettingsTab,
@@ -52,7 +65,10 @@ function parseEventToTimeline(ev: ConversationEvent): ChatTimelineItem | null {
     const summary = String(payload.summary ?? '');
     return {
       id: `ev-${ev.id}`,
+      seq: ev.seq,
       kind: 'condensation',
+      visibility: 'process',
+      channel: 'background',
       content: summary,
       noticeKind: `Context compacted · ${count} messages summarized`,
       createdAt: ev.created_at,
@@ -60,24 +76,42 @@ function parseEventToTimeline(ev: ConversationEvent): ChatTimelineItem | null {
   }
 
   const content = typeof payload.content === 'string' ? payload.content : '';
+  const displayContent = typeof payload.display_content === 'string' ? payload.display_content : '';
+  const contextInjections = Array.isArray(payload.context_injections)
+    ? payload.context_injections.filter((v): v is string => typeof v === 'string')
+    : undefined;
   const reasoning = typeof payload.reasoning_content === 'string' ? payload.reasoning_content : '';
   const toolCalls = Array.isArray(payload.tool_calls) ? (payload.tool_calls as ChatTimelineItem['toolCalls']) : undefined;
   const toolCallId = typeof payload.tool_call_id === 'string' ? payload.tool_call_id : undefined;
+  const visibility =
+    payload.visibility === 'visible' || payload.visibility === 'process' || payload.visibility === 'internal'
+      ? payload.visibility
+      : undefined;
+  const channel = payload.channel === 'chat' || payload.channel === 'background' ? payload.channel : undefined;
+  const provider = typeof payload.provider === 'string' ? payload.provider : undefined;
+  const model = typeof payload.model === 'string' ? payload.model : undefined;
 
   if (ev.role === 'user') {
     return {
       id: `ev-${ev.id}`,
+      seq: ev.seq,
       kind: 'user',
       role: 'user',
-      content,
+      visibility: visibility ?? 'visible',
+      channel: channel ?? 'chat',
+      content: displayContent || stripInternalTurnContext(content),
+      contextInjections,
       createdAt: ev.created_at,
     };
   }
   if (ev.role === 'tool') {
     return {
       id: `ev-${ev.id}`,
+      seq: ev.seq,
       kind: 'tool',
       role: 'tool',
+      visibility: visibility ?? 'process',
+      channel: channel ?? 'background',
       content,
       toolCallId,
       createdAt: ev.created_at,
@@ -85,8 +119,13 @@ function parseEventToTimeline(ev: ConversationEvent): ChatTimelineItem | null {
   }
   return {
     id: `ev-${ev.id}`,
+    seq: ev.seq,
     kind: 'assistant',
     role: 'assistant',
+    visibility,
+    channel,
+    provider,
+    model,
     content,
     reasoning: reasoning || undefined,
     toolCalls,
@@ -97,6 +136,8 @@ function parseEventToTimeline(ev: ConversationEvent): ChatTimelineItem | null {
 
 class TetherStore {
   theme = $state<ThemeMode>('mocha');
+  processDisplayMode = $state<ProcessDisplayMode>('compact');
+  backgroundEvents = $state<Array<{ id: string; kind: string; detail: string; createdAt: string }>>([]);
   authenticated = $state(false);
   authRequired = $state(false);
   bootstrapping = $state(true);
@@ -127,8 +168,12 @@ class TetherStore {
 
   // Threads & Main Chat
   threads = $state<ConversationThread[]>([]);
+  threadsPage = $state<OffsetPageMeta>(emptyOffsetMeta(30));
+  threadsLoadingMore = $state(false);
   activeThreadId = $state('');
   timeline = $state<ChatTimelineItem[]>([]);
+  timelinePage = $state<CursorPageMeta>(emptyCursorMeta(80));
+  timelineLoadingOlder = $state(false);
   turnActive = $state(false);
   compacting = $state(false);
   activeTurnId = $state('');
@@ -141,6 +186,8 @@ class TetherStore {
   // Active Crew Sub-Tab
   chatSubTab = $state<'main' | string>('main'); // 'main' or crew_id
   crews = $state<CrewSession[]>([]);
+  crewsPage = $state<OffsetPageMeta>(emptyOffsetMeta(20));
+  crewsLoadingMore = $state(false);
   leases = $state<LeaseInfo[]>([]);
   crewStreams = $state<Record<string, { content: string; reasoning: string }>>({});
   crewActivity = $state<Record<string, TurnActivity>>({});
@@ -152,8 +199,18 @@ class TetherStore {
 
   // Workbench Data
   mounts = $state<MountsListResponse | null>(null);
+  mountsFilesPage = $state<OffsetPageMeta>(emptyOffsetMeta(100));
+  mountsHiddenPage = $state<OffsetPageMeta>(emptyOffsetMeta(100));
+  mountsLoadingMore = $state(false);
+  mountsQuery = $state('');
   diffs = $state<DiffsResponse | null>(null);
+  diffsPage = $state<OffsetPageMeta>(emptyOffsetMeta(10));
+  diffsLoadingMore = $state(false);
   todos = $state<TodoItem[]>([]);
+  todosPage = $state<OffsetPageMeta>(emptyOffsetMeta(50));
+  todosPendingTotal = $state(0);
+  todosCompletedTotal = $state(0);
+  todosLoadingMore = $state(false);
   tokens = $state<TokensResponse | null>(null);
   waterfall = $state<WaterfallTurnSample[]>([]);
   planContent = $state('');
@@ -188,7 +245,28 @@ class TetherStore {
     // Retired preference: drop any stale Simple/Expert flag from older builds.
     if (typeof localStorage !== 'undefined') {
       localStorage.removeItem('tether.ui_experience');
+      const savedProc = localStorage.getItem('tether_process_mode');
+      if (savedProc === 'compact' || savedProc === 'detailed' || savedProc === 'clean') {
+        this.processDisplayMode = savedProc;
+      }
     }
+  }
+
+  setProcessDisplayMode(next: ProcessDisplayMode) {
+    this.processDisplayMode = next;
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('tether_process_mode', next);
+    }
+  }
+
+  private pushBackgroundEvent(kind: string, detail: string) {
+    const entry = {
+      id: `bg-${++this.timelineSeq}`,
+      kind,
+      detail,
+      createdAt: new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+    };
+    this.backgroundEvents = [entry, ...this.backgroundEvents].slice(0, 20);
   }
 
   get hasProviderReady(): boolean {
@@ -273,14 +351,20 @@ class TetherStore {
     const [proj, setup, threadsRes, mountsRes, crewsRes, todosRes, tokensRes, planRes, settingsRes, diffsRes] = await Promise.all([
       apiFetch<ProjectInfo>('/api/v1/project').catch(() => null),
       apiFetch<SetupStatusResponse>('/api/v1/setup/status').catch(() => null),
-      apiFetch<{ active_thread_id: string; threads: ConversationThread[] }>('/api/v1/threads').catch(() => null),
-      apiFetch<MountsListResponse>('/api/v1/mounts').catch(() => null),
-      apiFetch<{ crews: CrewSession[]; leases: LeaseInfo[] }>('/api/v1/crews?all=1').catch(() => null),
-      apiFetch<{ todos: TodoItem[] }>('/api/v1/todos?all=1').catch(() => null),
+      apiFetch<{ active_thread_id: string; active_thread?: ConversationThread; threads: ConversationThread[]; page?: OffsetPageMeta }>(
+        `/api/v1/threads${buildOffsetQuery({ limit: 30 })}`
+      ).catch(() => null),
+      apiFetch<MountsListResponse>(`/api/v1/mounts${buildOffsetQuery({ limit: 100 })}`).catch(() => null),
+      apiFetch<{ crews: CrewSession[]; leases: LeaseInfo[]; page?: OffsetPageMeta }>(
+        `/api/v1/crews${buildOffsetQuery({ limit: 20, extra: { all: 1 } })}`
+      ).catch(() => null),
+      apiFetch<{ todos: TodoItem[]; page?: OffsetPageMeta; pending_total?: number; completed_total?: number }>(
+        `/api/v1/todos${buildOffsetQuery({ limit: 50, extra: { all: 1 } })}`
+      ).catch(() => null),
       apiFetch<TokensResponse>('/api/v1/tokens').catch(() => null),
       apiFetch<{ content: string; mode: GovernanceMode }>('/api/v1/plan').catch(() => null),
       apiFetch<{ global?: Record<string, unknown> }>('/api/v1/settings').catch(() => null),
-      apiFetch<DiffsResponse>('/api/v1/diffs').catch(() => null),
+      apiFetch<DiffsResponse>(`/api/v1/diffs${buildOffsetQuery({ limit: 10 })}`).catch(() => null),
     ]);
 
     if (proj) {
@@ -311,9 +395,25 @@ class TetherStore {
     }
     if (diffsRes) {
       this.diffs = diffsRes;
+      this.diffsPage = diffsRes.page ?? {
+        total: diffsRes.turns?.length ?? 0,
+        limit: 10,
+        offset: 0,
+        has_more: false,
+      };
     }
     if (threadsRes) {
-      this.threads = threadsRes.threads ?? [];
+      let list = threadsRes.threads ?? [];
+      if (threadsRes.active_thread && !list.some((t) => t.id === threadsRes.active_thread!.id)) {
+        list = [...list, threadsRes.active_thread];
+      }
+      this.threads = list;
+      this.threadsPage = threadsRes.page ?? {
+        total: list.length,
+        limit: 30,
+        offset: 0,
+        has_more: false,
+      };
       if (threadsRes.active_thread_id) {
         this.activeThreadId = threadsRes.active_thread_id;
         await this.loadThreadEvents(this.activeThreadId);
@@ -321,13 +421,44 @@ class TetherStore {
     }
     if (mountsRes) {
       this.mounts = mountsRes;
+      this.mountsQuery = '';
+      this.mountsFilesPage = mountsRes.files_page ?? {
+        total: mountsRes.files?.length ?? 0,
+        limit: 100,
+        offset: 0,
+        has_more: false,
+      };
+      this.mountsHiddenPage = mountsRes.unmounted_page ?? {
+        total: mountsRes.unmounted_files?.length ?? 0,
+        limit: 100,
+        offset: 0,
+        has_more: false,
+      };
       this.mountsVersion++;
     }
     if (crewsRes) {
       this.crews = crewsRes.crews ?? [];
+      this.crewsPage = crewsRes.page ?? {
+        total: this.crews.length,
+        limit: 20,
+        offset: 0,
+        has_more: false,
+      };
       this.leases = crewsRes.leases ?? [];
     }
-    if (todosRes) this.todos = todosRes.todos ?? [];
+    if (todosRes) {
+      this.todos = todosRes.todos ?? [];
+      this.todosPage = todosRes.page ?? {
+        total: this.todos.length,
+        limit: 50,
+        offset: 0,
+        has_more: false,
+      };
+      this.todosPendingTotal =
+        todosRes.pending_total ?? this.todos.filter((t) => t.Status !== 'completed').length;
+      this.todosCompletedTotal =
+        todosRes.completed_total ?? this.todos.filter((t) => t.Status === 'completed').length;
+    }
     if (tokensRes) this.ingestTokens(tokensRes);
     if (planRes) {
       this.planContent = planRes.content ?? '';
@@ -384,19 +515,100 @@ class TetherStore {
   }
 
   async refreshCrews() {
-    const res = await apiFetch<{ crews: CrewSession[]; leases: LeaseInfo[] }>('/api/v1/crews?all=1').catch(() => null);
+    const limit = refreshWindowLimit(this.crews.length, 20, 200);
+    const res = await apiFetch<{ crews: CrewSession[]; leases: LeaseInfo[]; page?: OffsetPageMeta }>(
+      `/api/v1/crews${buildOffsetQuery({ limit, offset: 0, extra: { all: 1 } })}`
+    ).catch(() => null);
     if (res) {
       this.crews = res.crews ?? [];
+      this.crewsPage = res.page ?? { total: this.crews.length, limit, offset: 0, has_more: false };
       this.leases = res.leases ?? [];
     }
   }
 
-  async refreshMounts(q = '') {
-    const qs = q ? `?q=${encodeURIComponent(q)}` : '';
+  async loadMoreCrews() {
+    if (this.crewsLoadingMore || !this.crewsPage.has_more) return;
+    this.crewsLoadingMore = true;
+    try {
+      const offset = this.crews.length;
+      const res = await apiFetch<{ crews: CrewSession[]; leases: LeaseInfo[]; page?: OffsetPageMeta }>(
+        `/api/v1/crews${buildOffsetQuery({ limit: 20, offset, extra: { all: 1 } })}`
+      ).catch(() => null);
+      if (res) {
+        this.crews = mergeUniqueByKey(this.crews, res.crews ?? [], (c) => c.id);
+        this.crewsPage = res.page ?? { total: this.crews.length, limit: 20, offset, has_more: false };
+        if (res.leases) this.leases = res.leases;
+      }
+    } finally {
+      this.crewsLoadingMore = false;
+    }
+  }
+
+  async refreshMounts(q = this.mountsQuery, forceRefresh = false) {
+    const isSameQuery = q === this.mountsQuery;
+    const filesLimit = isSameQuery ? refreshWindowLimit(this.mounts?.files?.length ?? 0, 100, 500) : 100;
+    const hiddenLimit = isSameQuery ? refreshWindowLimit(this.mounts?.unmounted_files?.length ?? 0, 100, 500) : 100;
+    const qs = buildOffsetQuery({
+      limit: filesLimit,
+      offset: 0,
+      extra: {
+        q: q || undefined,
+        unmounted_limit: hiddenLimit,
+        refresh: forceRefresh ? 1 : undefined,
+      },
+    });
     const res = await apiFetch<MountsListResponse>(`/api/v1/mounts${qs}`).catch(() => null);
     if (res) {
+      this.mountsQuery = q;
       this.mounts = res;
+      this.mountsFilesPage = res.files_page ?? { total: res.files?.length ?? 0, limit: filesLimit, offset: 0, has_more: false };
+      this.mountsHiddenPage = res.unmounted_page ?? { total: res.unmounted_files?.length ?? 0, limit: hiddenLimit, offset: 0, has_more: false };
       this.mountsVersion++;
+    }
+  }
+
+  async loadMoreMountedFiles() {
+    if (this.mountsLoadingMore || !this.mountsFilesPage.has_more || !this.mounts) return;
+    this.mountsLoadingMore = true;
+    try {
+      const offset = this.mounts.files?.length ?? 0;
+      const qs = buildOffsetQuery({
+        limit: 100,
+        offset,
+        extra: { q: this.mountsQuery || undefined, scope: 'mounted' },
+      });
+      const res = await apiFetch<MountsListResponse>(`/api/v1/mounts${qs}`).catch(() => null);
+      if (res && this.mounts) {
+        const merged = mergeUniqueByKey(this.mounts.files ?? [], res.files ?? [], (f) => f.rel_path);
+        this.mounts = { ...this.mounts, files: merged };
+        this.mountsFilesPage = res.files_page ?? { total: merged.length, limit: 100, offset, has_more: false };
+        this.mountsVersion++;
+      }
+    } finally {
+      this.mountsLoadingMore = false;
+    }
+  }
+
+  async loadMoreHiddenFiles() {
+    if (this.mountsLoadingMore || !this.mountsHiddenPage.has_more || !this.mounts) return;
+    this.mountsLoadingMore = true;
+    try {
+      const offset = this.mounts.unmounted_files?.length ?? 0;
+      const qs = buildOffsetQuery({
+        limit: 100,
+        offset,
+        prefix: 'unmounted',
+        extra: { q: this.mountsQuery || undefined, scope: 'unmounted' },
+      });
+      const res = await apiFetch<MountsListResponse>(`/api/v1/mounts${qs}`).catch(() => null);
+      if (res && this.mounts) {
+        const merged = mergeUniqueByKey(this.mounts.unmounted_files ?? [], res.unmounted_files ?? [], (f) => f.rel_path);
+        this.mounts = { ...this.mounts, unmounted_files: merged };
+        this.mountsHiddenPage = res.unmounted_page ?? { total: merged.length, limit: 100, offset, has_more: false };
+        this.mountsVersion++;
+      }
+    } finally {
+      this.mountsLoadingMore = false;
     }
   }
 
@@ -405,7 +617,7 @@ class TetherStore {
       method: 'PATCH',
       body: JSON.stringify({ path: relPath, access_mode: accessMode }),
     });
-    await this.refreshMounts();
+    await this.refreshMounts(this.mountsQuery, true);
     this.notify(
       accessMode === 'ignored'
         ? `Unmounted ${relPath} from Tether project (invisible to AI)`
@@ -415,15 +627,61 @@ class TetherStore {
   }
 
   async refreshDiffs() {
-    const res = await apiFetch<DiffsResponse>('/api/v1/diffs').catch(() => null);
+    const limit = refreshWindowLimit(this.diffs?.turns?.length ?? 0, 10, 100);
+    const res = await apiFetch<DiffsResponse>(`/api/v1/diffs${buildOffsetQuery({ limit, offset: 0 })}`).catch(() => null);
     if (res) {
       this.diffs = res;
+      this.diffsPage = res.page ?? { total: res.turns?.length ?? 0, limit, offset: 0, has_more: false };
+    }
+  }
+
+  async loadMoreDiffs() {
+    if (this.diffsLoadingMore || !this.diffsPage.has_more || !this.diffs) return;
+    this.diffsLoadingMore = true;
+    try {
+      const offset = this.diffs.turns?.length ?? 0;
+      const qs = buildOffsetQuery({ limit: 10, offset, extra: { include_git: 0 } });
+      const res = await apiFetch<DiffsResponse>(`/api/v1/diffs${qs}`).catch(() => null);
+      if (res && this.diffs) {
+        const merged = mergeUniqueByKey(this.diffs.turns ?? [], res.turns ?? [], (t) => t.turn);
+        this.diffs = { ...this.diffs, turns: merged };
+        this.diffsPage = res.page ?? { total: merged.length, limit: 10, offset, has_more: false };
+      }
+    } finally {
+      this.diffsLoadingMore = false;
     }
   }
 
   async refreshTodos() {
-    const res = await apiFetch<{ todos: TodoItem[] }>('/api/v1/todos?all=1').catch(() => null);
-    if (res) this.todos = res.todos ?? [];
+    const limit = refreshWindowLimit(this.todos.length, 50, 200);
+    const res = await apiFetch<{ todos: TodoItem[]; page?: OffsetPageMeta; pending_total?: number; completed_total?: number }>(
+      `/api/v1/todos${buildOffsetQuery({ limit, offset: 0, extra: { all: 1 } })}`
+    ).catch(() => null);
+    if (res) {
+      this.todos = res.todos ?? [];
+      this.todosPage = res.page ?? { total: this.todos.length, limit, offset: 0, has_more: false };
+      this.todosPendingTotal = res.pending_total ?? this.todos.filter((t) => t.Status !== 'completed').length;
+      this.todosCompletedTotal = res.completed_total ?? this.todos.filter((t) => t.Status === 'completed').length;
+    }
+  }
+
+  async loadMoreTodos() {
+    if (this.todosLoadingMore || !this.todosPage.has_more) return;
+    this.todosLoadingMore = true;
+    try {
+      const offset = this.todos.length;
+      const res = await apiFetch<{ todos: TodoItem[]; page?: OffsetPageMeta; pending_total?: number; completed_total?: number }>(
+        `/api/v1/todos${buildOffsetQuery({ limit: 50, offset, extra: { all: 1 } })}`
+      ).catch(() => null);
+      if (res) {
+        this.todos = mergeUniqueByKey(this.todos, res.todos ?? [], (t) => t.ID);
+        this.todosPage = res.page ?? { total: this.todos.length, limit: 50, offset, has_more: false };
+        if (res.pending_total !== undefined) this.todosPendingTotal = res.pending_total;
+        if (res.completed_total !== undefined) this.todosCompletedTotal = res.completed_total;
+      }
+    } finally {
+      this.todosLoadingMore = false;
+    }
   }
 
   async refreshPlan() {
@@ -436,17 +694,48 @@ class TetherStore {
   }
 
   async refreshThreads() {
-    const res = await apiFetch<{ active_thread_id: string; threads: ConversationThread[] }>('/api/v1/threads').catch(() => null);
+    const limit = refreshWindowLimit(this.threads.length, 30, 200);
+    const res = await apiFetch<{
+      active_thread_id: string;
+      active_thread?: ConversationThread;
+      threads: ConversationThread[];
+      page?: OffsetPageMeta;
+    }>(`/api/v1/threads${buildOffsetQuery({ limit, offset: 0 })}`).catch(() => null);
     if (res) {
-      this.threads = res.threads ?? [];
+      let list = res.threads ?? [];
+      if (res.active_thread && !list.some((t) => t.id === res.active_thread!.id)) {
+        list = [...list, res.active_thread];
+      }
+      this.threads = list;
+      this.threadsPage = res.page ?? { total: list.length, limit, offset: 0, has_more: false };
       if (res.active_thread_id) this.activeThreadId = res.active_thread_id;
+    }
+  }
+
+  async loadMoreThreads() {
+    if (this.threadsLoadingMore || !this.threadsPage.has_more) return;
+    this.threadsLoadingMore = true;
+    try {
+      const offset = Math.min(this.threads.length, this.threadsPage.total);
+      const res = await apiFetch<{
+        active_thread_id: string;
+        active_thread?: ConversationThread;
+        threads: ConversationThread[];
+        page?: OffsetPageMeta;
+      }>(`/api/v1/threads${buildOffsetQuery({ limit: 30, offset })}`).catch(() => null);
+      if (res) {
+        this.threads = mergeUniqueByKey(this.threads, res.threads ?? [], (t) => t.id);
+        this.threadsPage = res.page ?? { total: this.threads.length, limit: 30, offset, has_more: false };
+      }
+    } finally {
+      this.threadsLoadingMore = false;
     }
   }
 
   async loadThreadEvents(threadID: string, preserveLocal = false) {
     if (!threadID) return;
-    const res = await apiFetch<{ thread: ConversationThread; events: ConversationEvent[] }>(
-      `/api/v1/threads/${encodeURIComponent(threadID)}/events`
+    const res = await apiFetch<{ thread: ConversationThread; events: ConversationEvent[]; page?: CursorPageMeta }>(
+      `/api/v1/threads/${encodeURIComponent(threadID)}/events${buildCursorQuery({ limit: 80 })}`
     ).catch(() => null);
     if (!res) return;
     // Ignore stale response if the user switched threads or a new turn started dispatching.
@@ -456,18 +745,80 @@ class TetherStore {
       const parsed = parseEventToTimeline(ev);
       if (parsed) items.push(parsed);
     }
+    const pageMeta: CursorPageMeta = res.page ?? {
+      total: items.length,
+      limit: 80,
+      has_more: false,
+    };
+
     if (!preserveLocal) {
       this.timeline = items;
+      this.timelinePage = pageMeta;
       return;
     }
     // Same-thread post-turn reload: keep on-screen transcript if server returned nothing usable,
-    // and preserve local-only notices/errors from this thread.
+    // preserve already-loaded older persisted pages when contiguous, and keep local-only notices/errors.
     if (items.length === 0 && this.timeline.length > 0) return;
-    const persistedIds = new Set(items.map((m) => m.id));
+
+    const incomingSeqs = items.map((m) => m.seq).filter((s): s is number => typeof s === 'number' && s > 0);
+    const oldestIncomingSeq = incomingSeqs.length > 0 ? Math.min(...incomingSeqs) : 0;
+
+    let mergedPersisted = items;
+    let mergedPage = pageMeta;
+    if (oldestIncomingSeq > 0) {
+      const existingOlder = this.timeline.filter(
+        (m) => typeof m.seq === 'number' && m.seq > 0 && m.seq < oldestIncomingSeq
+      );
+      if (existingOlder.length > 0) {
+        const newestOlderSeq = Math.max(...existingOlder.map((m) => m.seq as number));
+        // Only preserve older pages if contiguous (no gap from a >80 event turn)
+        if (newestOlderSeq + 1 >= oldestIncomingSeq) {
+          mergedPersisted = prependUniqueByKey(existingOlder, items, (m) => m.id);
+          const oldestOverallSeq = Math.min(...existingOlder.map((m) => m.seq as number));
+          mergedPage = {
+            ...pageMeta,
+            has_more: this.timelinePage.has_more,
+            next_before_seq: this.timelinePage.has_more ? oldestOverallSeq : undefined,
+          };
+        }
+      }
+    }
+
+    const persistedIds = new Set(mergedPersisted.map((m) => m.id));
     const localOnly = this.timeline.filter(
       (m) => !persistedIds.has(m.id) && (m.kind === 'notice' || m.kind === 'error' || m.kind === 'paused')
     );
-    this.timeline = localOnly.length > 0 ? [...items, ...localOnly] : items;
+    this.timeline = localOnly.length > 0 ? [...mergedPersisted, ...localOnly] : mergedPersisted;
+    this.timelinePage = mergedPage;
+  }
+
+  async loadOlderThreadEvents() {
+    if (this.timelineLoadingOlder || !this.timelinePage.has_more || !this.activeThreadId) return;
+    const beforeSeq = this.timelinePage.next_before_seq;
+    if (!beforeSeq || beforeSeq <= 0) return;
+    const threadID = this.activeThreadId;
+    this.timelineLoadingOlder = true;
+    try {
+      const res = await apiFetch<{ thread: ConversationThread; events: ConversationEvent[]; page?: CursorPageMeta }>(
+        `/api/v1/threads/${encodeURIComponent(threadID)}/events${buildCursorQuery({ limit: 80, beforeSeq })}`
+      ).catch(() => null);
+      if (!res || threadID !== this.activeThreadId) return;
+      const older: ChatTimelineItem[] = [];
+      for (const ev of res.events ?? []) {
+        const parsed = parseEventToTimeline(ev);
+        if (parsed) older.push(parsed);
+      }
+      if (older.length > 0) {
+        this.timeline = prependUniqueByKey(older, this.timeline, (m) => m.id);
+      }
+      if (res.page) {
+        this.timelinePage = res.page;
+      } else {
+        this.timelinePage = { ...this.timelinePage, has_more: false, next_before_seq: undefined };
+      }
+    } finally {
+      this.timelineLoadingOlder = false;
+    }
   }
 
   async selectThread(threadID: string): Promise<boolean> {
@@ -482,6 +833,7 @@ class TetherStore {
       });
       this.activeThreadId = threadID;
       this.timeline = [];
+      this.timelinePage = emptyCursorMeta(80);
       this.chatSubTab = 'main';
       await this.loadThreadEvents(threadID, false);
       await this.refreshCrews();
@@ -504,6 +856,7 @@ class TetherStore {
       });
       this.activeThreadId = created.id;
       this.timeline = [];
+      this.timelinePage = emptyCursorMeta(80);
       this.chatSubTab = 'main';
       await this.refreshThreads();
       return true;
@@ -1076,6 +1429,14 @@ class TetherStore {
     this.project = proj;
     this.mode = proj.mode;
     this.timeline = [];
+    this.timelinePage = emptyCursorMeta(80);
+    this.threadsPage = emptyOffsetMeta(30);
+    this.crewsPage = emptyOffsetMeta(20);
+    this.todosPage = emptyOffsetMeta(50);
+    this.diffsPage = emptyOffsetMeta(10);
+    this.mountsFilesPage = emptyOffsetMeta(100);
+    this.mountsHiddenPage = emptyOffsetMeta(100);
+    this.mountsQuery = '';
     this.queuedPrompts = this.queuesByWorkspace[this.workspaceId] ?? [];
     this.pendingApprovals = proj.pending_approvals ?? [];
     this.btwHistory = [];
@@ -1213,7 +1574,14 @@ class TetherStore {
     });
 
     es.addEventListener('chat.done', async (ev) => {
-      const d = safeJSON<{ workspace_id?: string; thread_id?: string; turn_id?: string; reply?: string }>(ev.data);
+      const d = safeJSON<{
+        workspace_id?: string;
+        thread_id?: string;
+        turn_id?: string;
+        reply?: string;
+        provider?: string;
+        model?: string;
+      }>(ev.data);
       if (!matchesWS(d)) return;
       if (d?.turn_id && this.activeTurnId && d.turn_id !== this.activeTurnId) return;
       const finishedThreadId = d?.thread_id || this.activeThreadId;
@@ -1225,6 +1593,8 @@ class TetherStore {
           this.timeline[idx] = {
             ...this.timeline[idx],
             content: finalText,
+            provider: d?.provider ?? this.timeline[idx].provider,
+            model: d?.model ?? this.timeline[idx].model,
             streaming: false,
             clarifications: extractClarificationQuestions(finalText),
           };
@@ -1235,6 +1605,10 @@ class TetherStore {
               id: `done-${++this.timelineSeq}`,
               kind: 'assistant',
               role: 'assistant',
+              visibility: 'visible',
+              channel: 'chat',
+              provider: d.provider,
+              model: d.model,
               content: d.reply,
               clarifications: extractClarificationQuestions(d.reply),
             },
@@ -1273,15 +1647,26 @@ class TetherStore {
       if (!d || !matchesWS(d)) return;
       if (d.turn_id && this.activeTurnId && d.turn_id !== this.activeTurnId) return;
       if (d.active_prompt) this.activePrompt = d.active_prompt;
+      const prev = this.turnActivity;
       this.turnActivity = {
         phase: d.phase,
         detail: d.detail,
         tool: d.tool,
+        provider: d.provider || prev?.provider,
+        model: d.model || prev?.model,
+        step: d.step || prev?.step,
+        message_count: d.message_count || prev?.message_count,
+        est_tokens: d.est_tokens || prev?.est_tokens,
+        prompt_preview: d.prompt_preview || prev?.prompt_preview,
+        channel: d.channel || prev?.channel,
         started_at: d.started_at,
         last_activity_at: d.last_activity_at || Date.now(),
         turn_id: d.turn_id,
         active_prompt: d.active_prompt,
       };
+      if (d.channel === 'background' && d.detail) {
+        this.pushBackgroundEvent(d.phase || 'background', d.detail);
+      }
       this.stallWarning = null;
     });
 
@@ -1324,11 +1709,14 @@ class TetherStore {
         const d = safeJSON<{ workspace_id?: string; detail?: string }>(ev.data);
         if (!matchesWS(d)) return;
         const detail = d?.detail || ev.data;
+        this.pushBackgroundEvent(noticeKind, detail);
         this.timeline = [
           ...this.timeline,
           {
             id: `notice-${noticeKind}-${++this.timelineSeq}`,
             kind: 'notice',
+            visibility: 'process',
+            channel: 'background',
             noticeKind,
             content: detail,
           },
@@ -1347,6 +1735,7 @@ class TetherStore {
       if (!matchesWS(d)) return;
       const summaryText = d?.summary ?? '';
       const label = `Context compacted · ${d?.condensed_count ?? 0} messages summarized`;
+      this.pushBackgroundEvent('condenser.ran', label);
       const last = this.timeline[this.timeline.length - 1];
       if (!(last?.kind === 'condensation' && last.content === summaryText)) {
         this.timeline = [
@@ -1354,6 +1743,8 @@ class TetherStore {
           {
             id: `condense-${++this.timelineSeq}`,
             kind: 'condensation',
+            visibility: 'process',
+            channel: 'background',
             noticeKind: label,
             content: summaryText,
           },

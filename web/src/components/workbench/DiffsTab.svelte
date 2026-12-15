@@ -5,6 +5,7 @@
   import DiffCodeBlock from '../ui/DiffCodeBlock.svelte';
   import EmptyState from '../ui/EmptyState.svelte';
   import ModalDialog from '../ui/ModalDialog.svelte';
+  import PaginationBar from '../ui/PaginationBar.svelte';
   import SegmentedTabs from '../ui/SegmentedTabs.svelte';
 
   let mode = $state<'snapshots' | 'git'>('snapshots');
@@ -180,6 +181,14 @@
           {/each}
         </div>
       {/each}
+      <PaginationBar
+        itemLabel="turns"
+        loaded={app.diffs?.turns?.length ?? 0}
+        total={app.diffsPage.total}
+        hasMore={app.diffsPage.has_more}
+        loading={app.diffsLoadingMore}
+        onload={() => app.loadMoreDiffs()}
+      />
     {/if}
   </div>
 </div>

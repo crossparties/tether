@@ -19,10 +19,12 @@ import (
 	"time"
 
 	tetherctx "github.com/crossparties/tether/internal/context"
+	"github.com/crossparties/tether/internal/core"
 	"github.com/crossparties/tether/internal/doctor"
 	"github.com/crossparties/tether/internal/harness"
 	"github.com/crossparties/tether/internal/mcp"
 	"github.com/crossparties/tether/internal/mount"
+	"github.com/crossparties/tether/internal/pagination"
 	"github.com/crossparties/tether/internal/preview"
 	"github.com/crossparties/tether/internal/snapshot"
 )
@@ -39,17 +41,23 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	eng, _ := slot.activeState()
 	ws := ""
 	mode := ""
+	schemaWarning := ""
 	if eng != nil {
 		ws = eng.Workspace
 		mode = eng.GetMode()
+		schemaWarning = eng.SchemaWarning
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"ok":        true,
 		"status":    "ok",
 		"version":   s.version,
 		"workspace": ws,
 		"mode":      mode,
-	})
+	}
+	if schemaWarning != "" {
+		resp["schema_warning"] = schemaWarning
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // --- Setup, Keys & Project ---
@@ -495,6 +503,19 @@ func (s *Server) handleProjectBrowse(w http.ResponseWriter, r *http.Request) {
 
 // --- Mounts, Files & Ignore ---
 
+func filterMountedByQuery(items []mountedFileView, q string) []mountedFileView {
+	if q == "" {
+		return items
+	}
+	out := make([]mountedFileView, 0, min(len(items), 64))
+	for _, it := range items {
+		if strings.Contains(strings.ToLower(it.RelPath), q) {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
 func (s *Server) handleMountsList(w http.ResponseWriter, r *http.Request) {
 	slot, ok := s.slotForRequest(w, r)
 	if !ok {
@@ -506,131 +527,48 @@ func (s *Server) handleMountsList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m := eng.Mount()
-	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
-
-	leases, _ := m.ListActiveLeases()
-	leaseByPath := make(map[string]mount.LeaseInfo)
-	for _, l := range leases {
-		for _, f := range l.Files {
-			leaseByPath[f] = l
-		}
+	query := r.URL.Query()
+	q := strings.ToLower(strings.TrimSpace(query.Get("q")))
+	scope := strings.ToLower(strings.TrimSpace(query.Get("scope")))
+	if scope == "" {
+		scope = "both"
 	}
+	forceRefresh := query.Get("refresh") == "1"
 
-	type mountedFileView struct {
-		RelPath        string           `json:"rel_path"`
-		Ext            string           `json:"ext"`
-		SizeBytes      int64            `json:"size_bytes"`
-		SizeHuman      string           `json:"size_human"`
-		AccessMode     mount.AccessMode `json:"access_mode"`
-		Source         string           `json:"source"`
-		MatchedPattern string           `json:"matched_pattern,omitempty"`
-		Reason         string           `json:"reason,omitempty"`
-		IsBuiltin      bool             `json:"is_builtin,omitempty"`
-		LeaseCrewID    string           `json:"lease_crew_id,omitempty"`
-		LeaseExpiresAt string           `json:"lease_expires_at,omitempty"`
+	filesReq := pagination.ParseOffset(query, 100, 500)
+	unmountedReq := pagination.ParseOffsetPrefixed(query, "unmounted", 100, 500)
+
+	allMounted, allUnmounted, leases := slot.cachedMountWalk(eng, forceRefresh)
+	filteredMounted := filterMountedByQuery(allMounted, q)
+	filteredUnmounted := filterMountedByQuery(allUnmounted, q)
+
+	var filesPage pagination.OffsetPage[mountedFileView]
+	var unmountedPage pagination.OffsetPage[mountedFileView]
+	switch scope {
+	case "mounted":
+		filesPage = pagination.SliceOffset(filteredMounted, filesReq)
+		unmountedPage = pagination.OffsetPage[mountedFileView]{
+			Items: []mountedFileView{},
+			Meta:  pagination.NewOffsetMeta(len(filteredUnmounted), unmountedReq.Limit, unmountedReq.Offset, 0),
+		}
+	case "unmounted":
+		filesPage = pagination.OffsetPage[mountedFileView]{
+			Items: []mountedFileView{},
+			Meta:  pagination.NewOffsetMeta(len(filteredMounted), filesReq.Limit, filesReq.Offset, 0),
+		}
+		unmountedPage = pagination.SliceOffset(filteredUnmounted, unmountedReq)
+	default:
+		filesPage = pagination.SliceOffset(filteredMounted, filesReq)
+		unmountedPage = pagination.SliceOffset(filteredUnmounted, unmountedReq)
 	}
-
-	mountedItems := make([]mountedFileView, 0, 64)
-	unmountedItems := make([]mountedFileView, 0, 16)
-
-	absRoot := m.Workspace()
-	_ = filepath.WalkDir(absRoot, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		name := d.Name()
-		if d.IsDir() {
-			if path != absRoot && (name == ".git" || name == ".tether" || name == ".ssh" || mount.IsDefaultSkipDirName(name)) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		rel, rerr := filepath.Rel(absRoot, path)
-		if rerr != nil {
-			return nil
-		}
-		relSlash := filepath.ToSlash(rel)
-		if mount.IsInternalSubstrateRel(relSlash) {
-			return nil
-		}
-		if q != "" && !strings.Contains(strings.ToLower(relSlash), q) {
-			return nil
-		}
-
-		var sizeBytes int64
-		if fi, serr := d.Info(); serr == nil {
-			sizeBytes = fi.Size()
-		}
-		ext := strings.ToLower(filepath.Ext(name))
-		if ext == "" {
-			ext = name
-		}
-
-		dec := m.AuthorizePath(relSlash, mount.OpRead, "code")
-		if dec.Allowed && !dec.IsDir {
-			mode := dec.AccessMode
-			if mode == "" {
-				mode = mount.AccessRW
-			}
-			source := "default"
-			if _, ok := m.GetMountedMode(relSlash); ok {
-				source = "manual"
-			} else if mount.IsPolicyConfigRel(relSlash) {
-				mode = mount.AccessGuarded
-				source = "builtin"
-			}
-			item := mountedFileView{
-				RelPath:    relSlash,
-				Ext:        ext,
-				SizeBytes:  sizeBytes,
-				SizeHuman:  tetherctx.FormatByteSize(sizeBytes),
-				AccessMode: mode,
-				Source:     source,
-			}
-			if l, ok := leaseByPath[relSlash]; ok {
-				item.LeaseCrewID = l.CrewID
-				item.LeaseExpiresAt = l.ExpiresAt.Format(time.RFC3339)
-			}
-			mountedItems = append(mountedItems, item)
-			return nil
-		}
-
-		// File is on disk in the workspace but NOT mounted into the Tether project
-		// (invisible to AI Harness / RepoMap / FTS5 / MCP tools, visible in Web UI for manual mounting).
-		unmountSource := "tetherignore"
-		if dec.IsBuiltin {
-			unmountSource = "auto-secret"
-		} else if ov, ok := m.GetMountedMode(relSlash); ok && ov == mount.AccessIgnored {
-			unmountSource = "manual"
-		}
-		unmountedItems = append(unmountedItems, mountedFileView{
-			RelPath:        relSlash,
-			Ext:            ext,
-			SizeBytes:      sizeBytes,
-			SizeHuman:      tetherctx.FormatByteSize(sizeBytes),
-			AccessMode:     mount.AccessIgnored,
-			Source:         unmountSource,
-			MatchedPattern: dec.MatchedPattern,
-			Reason:         dec.Reason,
-			IsBuiltin:      dec.IsBuiltin,
-		})
-		return nil
-	})
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"workspace":        eng.Workspace,
 		"mode":             eng.GetMode(),
-		"files":            mountedItems,
-		"unmounted_files":  unmountedItems,
+		"files":            filesPage.Items,
+		"files_page":       filesPage.Meta,
+		"unmounted_files":  unmountedPage.Items,
+		"unmounted_page":   unmountedPage.Meta,
 		"leases":           leases,
 		"builtin_patterns": mount.BuiltinSecretPatterns(),
 		"custom_rules":     m.CustomRules(),
@@ -684,6 +622,7 @@ func (s *Server) handleMountsModePatch(w http.ResponseWriter, r *http.Request) {
 			return !eng.Mount().AuthorizePath(p, mount.OpRead, "code").Allowed
 		})
 	}
+	slot.invalidateMountCache()
 	s.hub.PublishWorkspace(slot.ID, "mount.updated", map[string]any{
 		"path":        relSlash,
 		"access_mode": req.AccessMode,
@@ -830,6 +769,7 @@ func (s *Server) handleIgnorePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	slot.invalidateMountCache()
 	s.hub.PublishWorkspace(slot.ID, "mount.updated", map[string]any{
 		"ignore_updated": true,
 		"purged_kb":      purged,
@@ -950,15 +890,36 @@ func (s *Server) handleThreadsList(w http.ResponseWriter, r *http.Request) {
 		activeID = run.ThreadID()
 		_, _ = eng.EnsureThread(activeID, "Main Thread")
 	}
-	threads, err := eng.ListThreads(50)
+	req := pagination.ParseOffset(r.URL.Query(), 30, 200)
+	page, err := eng.ListThreadsPage(req)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"active_thread_id": activeID,
-		"threads":          threads,
-	})
+		"threads":          page.Items,
+		"page":             page.Meta,
+	}
+	if activeID != "" {
+		var activeThread *core.ConversationThread
+		for i := range page.Items {
+			if page.Items[i].ID == activeID {
+				cp := page.Items[i]
+				activeThread = &cp
+				break
+			}
+		}
+		if activeThread == nil {
+			if th, gerr := eng.GetThread(activeID); gerr == nil {
+				activeThread = &th
+			}
+		}
+		if activeThread != nil {
+			resp["active_thread"] = activeThread
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleThreadsCreateOrSelect(w http.ResponseWriter, r *http.Request) {
@@ -1045,19 +1006,21 @@ func (s *Server) handleThreadEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	events, err := eng.ListThreadEventsForActor(id, "", 500)
+	req := pagination.ParseCursor(r.URL.Query(), 80, 500)
+	page, err := eng.ListThreadEventsPage(id, "", req)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	for i := range events {
-		if events[i].Role == "condensation" {
-			events[i].PayloadJSON = stripCondensationMessages(events[i].PayloadJSON)
+	for i := range page.Items {
+		if page.Items[i].Role == "condensation" {
+			page.Items[i].PayloadJSON = stripCondensationMessages(page.Items[i].PayloadJSON)
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"thread": th,
-		"events": events,
+		"events": page.Items,
+		"page":   page.Meta,
 	})
 }
 
@@ -1388,14 +1351,16 @@ func (s *Server) handleCrewsList(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("all") != "1" && run != nil {
 		threadID = run.ThreadID()
 	}
-	crews, err := eng.ListCrewSessions(threadID)
+	req := pagination.ParseOffset(r.URL.Query(), 20, 200)
+	page, err := eng.ListCrewSessionsPage(threadID, req)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	leases, _ := eng.Mount().ListActiveLeases()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"crews":  crews,
+		"crews":  page.Items,
+		"page":   page.Meta,
 		"leases": leases,
 	})
 }
@@ -1420,14 +1385,16 @@ func (s *Server) handleCrewMessages(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	msgs, err := eng.ListThreadEventsForActor(cs.ParentThreadID, id, 500)
+	req := pagination.ParseCursor(r.URL.Query(), 80, 500)
+	page, err := eng.ListThreadEventsPage(cs.ParentThreadID, id, req)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"crew":     cs,
-		"messages": msgs,
+		"messages": page.Items,
+		"page":     page.Meta,
 	})
 }
 
@@ -1461,6 +1428,7 @@ func (s *Server) handleCrewAbort(w http.ResponseWriter, r *http.Request) {
 		s.hub.PublishWorkspace(slot.ID, "lease.updated", map[string]any{"crew_id": id, "action": "released"})
 		s.hub.PublishWorkspace(slot.ID, "crew.status", map[string]any{"crew_id": id, "status": "aborted"})
 	}
+	slot.invalidateMountCache()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"crew_id": id,
@@ -1536,8 +1504,11 @@ func (s *Server) handleDiffsGet(w http.ResponseWriter, r *http.Request) {
 		Entries []diffEntryView `json:"entries"`
 	}
 
-	turns := make([]diffTurnView, 0, len(indexes))
-	for _, idx := range indexes {
+	req := pagination.ParseOffset(r.URL.Query(), 10, 100)
+	idxPage := pagination.SliceOffset(indexes, req)
+
+	turns := make([]diffTurnView, 0, len(idxPage.Items))
+	for _, idx := range idxPage.Items {
 		tv := diffTurnView{
 			Turn:    idx.Turn,
 			CrewID:  idx.CrewID,
@@ -1582,9 +1553,14 @@ func (s *Server) handleDiffsGet(w http.ResponseWriter, r *http.Request) {
 		turns = append(turns, tv)
 	}
 
-	gitStatus, gitDiff := readGitDiffSummary(eng.Workspace, eng.Mount())
+	includeGit := req.Offset == 0 && r.URL.Query().Get("include_git") != "0"
+	var gitStatus, gitDiff string
+	if includeGit {
+		gitStatus, gitDiff = readGitDiffSummary(eng.Workspace, eng.Mount())
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"turns":      turns,
+		"page":       idxPage.Meta,
 		"git_status": gitStatus,
 		"git_diff":   gitDiff,
 	})
@@ -1736,6 +1712,7 @@ func (s *Server) handleDiffsUndoTurn(w http.ResponseWriter, r *http.Request) {
 	if run != nil && len(results) > 0 {
 		run.QueueTailNotice(fmt.Sprintf("User undid turn %s via Web UI (%d file(s))", turn, len(results)))
 	}
+	slot.invalidateMountCache()
 	s.hub.PublishWorkspace(slot.ID, "diff.updated", map[string]any{"turn": turn})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
@@ -1810,6 +1787,7 @@ func (s *Server) handleDiffsUndoFile(w http.ResponseWriter, r *http.Request) {
 	if run != nil {
 		run.QueueTailNotice(fmt.Sprintf("User restored %s from snapshot turn %s via Web UI", res.Path, turn))
 	}
+	slot.invalidateMountCache()
 	s.hub.PublishWorkspace(slot.ID, "diff.updated", map[string]any{"turn": turn, "path": res.Path})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
@@ -1858,6 +1836,7 @@ func (s *Server) handleDiffsUndoCrew(w http.ResponseWriter, r *http.Request) {
 	if run != nil && len(results) > 0 {
 		run.QueueTailNotice(fmt.Sprintf("User undid crew %s changes (%d file(s)) via Web UI", crewID, len(results)))
 	}
+	slot.invalidateMountCache()
 	s.hub.PublishWorkspace(slot.ID, "diff.updated", map[string]any{"crew_id": crewID})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
@@ -1979,13 +1958,17 @@ func (s *Server) handleTodosList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	includeCompleted := r.URL.Query().Get("all") != "0"
-	todos, err := eng.ListTodos(includeCompleted)
+	req := pagination.ParseOffset(r.URL.Query(), 50, 200)
+	page, pendingTotal, completedTotal, err := eng.ListTodosPage(includeCompleted, req)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"todos": todos,
+		"todos":           page.Items,
+		"page":            page.Meta,
+		"pending_total":   pendingTotal,
+		"completed_total": completedTotal,
 	})
 }
 
@@ -2037,12 +2020,16 @@ func (s *Server) handleGrantsList(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
 	}
-	grants, err := eng.ListApprovalGrants()
+	req := pagination.ParseOffset(r.URL.Query(), 30, 200)
+	page, err := eng.ListApprovalGrantsPage(req)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"grants": grants})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"grants": page.Items,
+		"page":   page.Meta,
+	})
 }
 
 func (s *Server) handleGrantsDelete(w http.ResponseWriter, r *http.Request) {
@@ -2095,8 +2082,12 @@ func (s *Server) handleMCPList(w http.ResponseWriter, r *http.Request) {
 		activeConns = run.ExternalMCP().ActiveConnections()
 		loadErrs = run.ExternalMCP().LoadErrors()
 	}
+	req := pagination.ParseOffset(r.URL.Query(), 30, 200)
+	page := pagination.SliceOffset(masked, req)
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"servers":            masked,
+		"servers":            page.Items,
+		"page":               page.Meta,
 		"active_connections": activeConns,
 		"load_errors":        loadErrs,
 		"serena_suggestion":  mcp.EvaluateSerenaSuggestionWithRegistry(reg, mode, false),
@@ -2629,10 +2620,14 @@ func (s *Server) handleSkillsList(w http.ResponseWriter, r *http.Request) {
 		Bytes       int    `json:"bytes"`
 	}
 
+	req := pagination.ParseOffset(r.URL.Query(), 30, 200)
 	entries, err := os.ReadDir(skillsDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			writeJSON(w, http.StatusOK, map[string]any{"skills": []skillView{}})
+			writeJSON(w, http.StatusOK, map[string]any{
+				"skills": []skillView{},
+				"page":   pagination.NewOffsetMeta(0, req.Limit, req.Offset, 0),
+			})
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -2640,7 +2635,12 @@ func (s *Server) handleSkillsList(w http.ResponseWriter, r *http.Request) {
 	}
 
 	m := eng.Mount()
-	var out []skillView
+	type skillCandidate struct {
+		name          string
+		relPath       string
+		canonicalPath string
+	}
+	var candidates []skillCandidate
 	for _, entry := range entries {
 		if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 			continue
@@ -2657,23 +2657,35 @@ func (s *Server) handleSkillsList(w http.ResponseWriter, r *http.Request) {
 		if !dec.Allowed || dec.IsDir || dec.IsMissing || !strings.HasPrefix(dec.RelPath, ".agents/skills/") {
 			continue
 		}
-		data, rerr := os.ReadFile(dec.CanonicalPath)
+		candidates = append(candidates, skillCandidate{
+			name:          name,
+			relPath:       dec.RelPath,
+			canonicalPath: dec.CanonicalPath,
+		})
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].name < candidates[j].name
+	})
+	candPage := pagination.SliceOffset(candidates, req)
+	out := make([]skillView, 0, len(candPage.Items))
+	for _, c := range candPage.Items {
+		data, rerr := os.ReadFile(c.canonicalPath)
 		if rerr != nil {
 			continue
 		}
 		body := string(data)
 		out = append(out, skillView{
-			Name:        name,
-			RelPath:     dec.RelPath,
+			Name:        c.name,
+			RelPath:     c.relPath,
 			Description: parseSkillDescription(body),
 			Content:     body,
 			Bytes:       len(data),
 		})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].Name < out[j].Name
+	writeJSON(w, http.StatusOK, map[string]any{
+		"skills": out,
+		"page":   candPage.Meta,
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"skills": out})
 }
 
 func parseSkillDescription(markdown string) string {
@@ -2759,19 +2771,40 @@ func (s *Server) handleMemoryGet(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "engine unavailable")
 		return
 	}
-	decisions, err := eng.GetDecisions()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+	query := r.URL.Query()
+	kind := strings.ToLower(strings.TrimSpace(query.Get("kind")))
+	if kind == "" {
+		kind = "both"
 	}
-	patterns, err := eng.GetPatterns()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+	decReq := pagination.ParseOffsetPrefixed(query, "decisions", 30, 200)
+	patReq := pagination.ParseOffsetPrefixed(query, "patterns", 30, 200)
+
+	var decPage pagination.OffsetPage[core.Decision]
+	var patPage pagination.OffsetPage[core.Pattern]
+	var err error
+	if kind == "both" || kind == "decisions" {
+		decPage, err = eng.ListDecisionsPage(decReq)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	} else {
+		decPage.Items = []core.Decision{}
+	}
+	if kind == "both" || kind == "patterns" {
+		patPage, err = eng.ListPatternsPage(patReq)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	} else {
+		patPage.Items = []core.Pattern{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"decisions": decisions,
-		"patterns":  patterns,
+		"decisions":      decPage.Items,
+		"decisions_page": decPage.Meta,
+		"patterns":       patPage.Items,
+		"patterns_page":  patPage.Meta,
 	})
 }
 

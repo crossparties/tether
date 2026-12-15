@@ -16,7 +16,9 @@
     { id: 'preview', label: 'Preview' },
   ];
 
-  let pendingTodos = $derived(app.todos.filter((t) => t.Status !== 'completed').length);
+  let pendingTodos = $derived(
+    app.todosPendingTotal || app.todos.filter((t) => t.Status !== 'completed').length
+  );
 
   let visibleTabs = $derived.by(() => {
     const base = [...baseTabs];

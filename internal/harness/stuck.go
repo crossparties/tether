@@ -10,13 +10,30 @@ import (
 )
 
 // TurnActivity describes what the agent is concretely doing right now so CLI/TUI/Web UI
-// can show live action telemetry and trigger stall warnings when activity goes silent.
+// can show live action telemetry, real AI dispatch context, and trigger stall warnings.
 type TurnActivity struct {
 	Phase          string `json:"phase"`                      // idle | waiting_key | calling_llm | streaming | executing_tool | awaiting_approval | condensing | waiting_crew
 	Detail         string `json:"detail,omitempty"`           // human-readable action, e.g. "Reading internal/webui/api.go"
 	Tool           string `json:"tool,omitempty"`             // active tool name when executing_tool / awaiting_approval
+	Provider       string `json:"provider,omitempty"`         // active LLM provider, e.g. "deepseek"
+	Model          string `json:"model,omitempty"`            // active LLM model, e.g. "deepseek-chat"
+	Step           int    `json:"step,omitempty"`             // 1-based step counter within active turn
+	MessageCount   int    `json:"message_count,omitempty"`    // message count dispatched to LLM server
+	EstTokens      int    `json:"est_tokens,omitempty"`       // estimated context tokens dispatched to LLM server
+	PromptPreview  string `json:"prompt_preview,omitempty"`   // sanitized summary of what is actually sent to the AI server
+	Channel        string `json:"channel,omitempty"`          // "chat" | "background" | "crew"
 	StartedAt      int64  `json:"started_at,omitempty"`       // unix ms when current phase began
 	LastActivityAt int64  `json:"last_activity_at,omitempty"` // unix ms of most recent progress/chunk/action
+}
+
+type dispatchActivityMeta struct {
+	Provider      string
+	Model         string
+	Step          int
+	MessageCount  int
+	EstTokens     int
+	PromptPreview string
+	Channel       string
 }
 
 // StuckError is a structured guardrail error returned when the agent repeats identical
@@ -50,6 +67,13 @@ func (e *StuckError) Error() string {
 			return fmt.Sprintf("stuck_detection: %s after repeating oscillating tool cycle (%d×) involving %s", verb, e.Repeat, e.Tool)
 		}
 		return fmt.Sprintf("stuck_detection: %s after repeating oscillating tool cycle (%d×)", verb, e.Repeat)
+	case "family_spin":
+		if e.ArgsBrief != "" {
+			return fmt.Sprintf("stuck_detection: %s after %d repetitive %s calls on the same command family (%s)", verb, e.Repeat, e.Tool, e.ArgsBrief)
+		}
+		return fmt.Sprintf("stuck_detection: %s after %d repetitive %s calls on the same command family", verb, e.Repeat, e.Tool)
+	case "output_stagnation":
+		return fmt.Sprintf("stuck_detection: %s after %d consecutive tool calls returned identical trivial output without edits", verb, e.Repeat)
 	default:
 		if e.ArgsBrief != "" {
 			return fmt.Sprintf("stuck_detection: %s after %d identical repetitions of %s (%s)", verb, e.Repeat, e.Tool, e.ArgsBrief)
@@ -103,12 +127,12 @@ func SanitizeBriefText(raw string, maxRunes int) string {
 	return string(runes[:maxRunes-1]) + "…"
 }
 
-// detectOscillationCycle detects repeating period-2 (A,B,A,B) or period-3 (A,B,C,A,B,C)
-// step-signature cycles at the tail of history where not all elements in the cycle are identical.
+// detectOscillationCycle detects repeating period-2 through period-12 step-signature
+// cycles at the tail of history where not all elements in the cycle are identical.
 // Returns (period, cycleCount) where cycleCount >= 2 means at least 2 full consecutive cycles matched.
 func detectOscillationCycle(history []string) (int, int) {
 	n := len(history)
-	for _, p := range []int{2, 3} {
+	for p := 2; p <= 12; p++ {
 		if n < p*2 {
 			continue
 		}
@@ -142,6 +166,68 @@ func detectOscillationCycle(history []string) (int, int) {
 		}
 	}
 	return 0, 0
+}
+
+// commandFamilySignature extracts a coarse normalized base command stem for piped shell commands
+// (everything before the first unquoted single `|`, ignoring `||`), so micro-verification loops like
+// `grep -rn "Fn" -A 14 repo.go | grep -c "token1"`, `... | grep -c "token2"` share one family key.
+func commandFamilySignature(name, rawArgs string) string {
+	if name != "run_command" {
+		return ""
+	}
+	var p struct {
+		Command string `json:"command"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(rawArgs)), &p); err != nil {
+		return ""
+	}
+	cmd := strings.TrimSpace(p.Command)
+	if cmd == "" {
+		return ""
+	}
+	pipeIdx := firstUnquotedSinglePipe(cmd)
+	if pipeIdx <= 0 {
+		return ""
+	}
+	stem := strings.Join(strings.Fields(strings.TrimSpace(cmd[:pipeIdx])), " ")
+	if stem == "" {
+		return ""
+	}
+	return "run_command:" + stem
+}
+
+func firstUnquotedSinglePipe(s string) int {
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' && !inSingle {
+			escaped = true
+			continue
+		}
+		if c == '\'' && !inDouble {
+			inSingle = !inSingle
+			continue
+		}
+		if c == '"' && !inSingle {
+			inDouble = !inDouble
+			continue
+		}
+		if !inSingle && !inDouble && c == '|' {
+			// Skip logical OR `||`
+			if i+1 < len(s) && s[i+1] == '|' {
+				i++
+				continue
+			}
+			return i
+		}
+	}
+	return -1
 }
 
 // FormatToolActivity returns a concise, secret-redacted human description of a tool call
@@ -227,6 +313,10 @@ func FormatToolActivity(name string, args map[string]any) string {
 }
 
 func (r *Runner) emitActivity(phase, detail, tool string) {
+	r.emitActivityWithMeta(phase, detail, tool, dispatchActivityMeta{})
+}
+
+func (r *Runner) emitActivityWithMeta(phase, detail, tool string, meta dispatchActivityMeta) {
 	if r == nil {
 		return
 	}
@@ -240,6 +330,21 @@ func (r *Runner) emitActivity(phase, detail, tool string) {
 		r.activityStartedAt = started
 	}
 	r.lastActivityAt = now
+	if meta.Provider == "" {
+		meta.Provider = r.cfg.Provider
+	}
+	if meta.Model == "" {
+		meta.Model = r.cfg.Model
+	}
+	if meta.Channel == "" {
+		if r.crewID != "" {
+			meta.Channel = "crew"
+		} else if phase == "condensing" || phase == "waiting_key" {
+			meta.Channel = "background"
+		} else {
+			meta.Channel = "chat"
+		}
+	}
 	cb := r.onEvent
 	r.mu.Unlock()
 
@@ -250,6 +355,13 @@ func (r *Runner) emitActivity(phase, detail, tool string) {
 		Phase:          phase,
 		Detail:         detail,
 		Tool:           tool,
+		Provider:       meta.Provider,
+		Model:          meta.Model,
+		Step:           meta.Step,
+		MessageCount:   meta.MessageCount,
+		EstTokens:      meta.EstTokens,
+		PromptPreview:  SanitizeBriefText(meta.PromptPreview, 180),
+		Channel:        meta.Channel,
 		StartedAt:      started,
 		LastActivityAt: now,
 	}

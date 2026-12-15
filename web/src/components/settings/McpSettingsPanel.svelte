@@ -1,14 +1,24 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { apiFetch } from '../../lib/api';
+  import {
+    buildOffsetQuery,
+    emptyOffsetMeta,
+    mergeUniqueByKey,
+    refreshWindowLimit,
+    type OffsetPageMeta,
+  } from '../../lib/pagination';
   import { app } from '../../lib/store.svelte';
   import type { ExternalMCPConfig, SerenaSuggestion, ServerTestResult } from '../../lib/types';
   import Icon from '../Icon.svelte';
   import EmptyState from '../ui/EmptyState.svelte';
+  import PaginationBar from '../ui/PaginationBar.svelte';
 
   const SECRET_MASK = '**********';
 
   let servers = $state<ExternalMCPConfig[]>([]);
+  let serversPage = $state<OffsetPageMeta>(emptyOffsetMeta(30));
+  let serversLoadingMore = $state(false);
   let activeConns = $state<string[]>([]);
   let loadErrors = $state<Record<string, string>>({});
   let serenaSug = $state<SerenaSuggestion | null>(null);
@@ -33,17 +43,42 @@
   let mcpErr = $state('');
 
   async function loadMCP() {
+    const limit = refreshWindowLimit(servers.length, 30, 200);
     const res = await apiFetch<{
       servers: ExternalMCPConfig[];
+      page?: OffsetPageMeta;
       active_connections?: string[];
       load_errors?: Record<string, string>;
       serena_suggestion?: SerenaSuggestion;
-    }>('/api/v1/mcp').catch(() => null);
+    }>(`/api/v1/mcp${buildOffsetQuery({ limit, offset: 0 })}`).catch(() => null);
     if (res) {
       servers = res.servers ?? [];
+      serversPage = res.page ?? { total: servers.length, limit, offset: 0, has_more: false };
       activeConns = res.active_connections ?? [];
       loadErrors = res.load_errors ?? {};
       serenaSug = res.serena_suggestion ?? null;
+    }
+  }
+
+  async function loadMoreServers() {
+    if (serversLoadingMore || !serversPage.has_more) return;
+    serversLoadingMore = true;
+    try {
+      const offset = servers.length;
+      const res = await apiFetch<{
+        servers: ExternalMCPConfig[];
+        page?: OffsetPageMeta;
+        active_connections?: string[];
+        load_errors?: Record<string, string>;
+      }>(`/api/v1/mcp${buildOffsetQuery({ limit: 30, offset })}`).catch(() => null);
+      if (res) {
+        servers = mergeUniqueByKey(servers, res.servers ?? [], (s) => `${s.scope ?? ''}:${s.name ?? ''}`);
+        serversPage = res.page ?? { total: servers.length, limit: 30, offset, has_more: false };
+        if (res.active_connections) activeConns = res.active_connections;
+        if (res.load_errors) loadErrors = res.load_errors;
+      }
+    } finally {
+      serversLoadingMore = false;
     }
   }
 
@@ -441,6 +476,14 @@
             </div>
           {/each}
         </div>
+        <PaginationBar
+          itemLabel="servers"
+          loaded={servers.length}
+          total={serversPage.total}
+          hasMore={serversPage.has_more}
+          loading={serversLoadingMore}
+          onload={loadMoreServers}
+        />
       {/if}
     </section>
 

@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/crossparties/tether/internal/pagination"
 )
 
 // Approval grants let the user say "stop asking about this path" once, instead
@@ -309,6 +311,46 @@ func (e *Engine) ListApprovalGrants() ([]ApprovalGrant, error) {
 		grants = append(grants, g)
 	}
 	return grants, rows.Err()
+}
+
+// ListApprovalGrantsPage returns offset-paginated live grants for the current session.
+func (e *Engine) ListApprovalGrantsPage(req pagination.OffsetRequest) (pagination.OffsetPage[ApprovalGrant], error) {
+	if e == nil || e.readDB == nil {
+		return pagination.OffsetPage[ApprovalGrant]{}, fmt.Errorf("engine is closed")
+	}
+	e.expireApprovalGrants()
+	req = pagination.NormalizeOffsetRequest(req, 30, 200)
+	var total int
+	if err := e.readDB.QueryRow(`SELECT COUNT(*) FROM approval_grants WHERE session_id = ?`, e.SessionID).Scan(&total); err != nil {
+		return pagination.OffsetPage[ApprovalGrant]{}, err
+	}
+	rows, err := e.readDB.Query(`
+		SELECT id, session_id, path_scope, kind, created_at, COALESCE(expires_at, '')
+		FROM approval_grants
+		WHERE session_id = ?
+		ORDER BY id DESC
+		LIMIT ? OFFSET ?
+	`, e.SessionID, req.Limit, req.Offset)
+	if err != nil {
+		return pagination.OffsetPage[ApprovalGrant]{}, err
+	}
+	defer rows.Close()
+
+	grants := make([]ApprovalGrant, 0)
+	for rows.Next() {
+		var g ApprovalGrant
+		if err := rows.Scan(&g.ID, &g.SessionID, &g.PathScope, &g.Kind, &g.CreatedAt, &g.ExpiresAt); err != nil {
+			return pagination.OffsetPage[ApprovalGrant]{}, err
+		}
+		grants = append(grants, g)
+	}
+	if err := rows.Err(); err != nil {
+		return pagination.OffsetPage[ApprovalGrant]{}, err
+	}
+	return pagination.OffsetPage[ApprovalGrant]{
+		Items: grants,
+		Meta:  pagination.NewOffsetMeta(total, req.Limit, req.Offset, len(grants)),
+	}, nil
 }
 
 // RevokeApprovalGrants drops every grant for the current session and reports how

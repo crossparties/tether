@@ -1,7 +1,10 @@
 <script lang="ts">
+  import { apiFetch } from '../lib/api';
   import { applyMentionReplacement, filterMountFiles, parseComposerTrigger } from '../lib/autocomplete';
   import { renderMarkdown } from '../lib/markdown';
+  import { buildOffsetQuery } from '../lib/pagination';
   import { app } from '../lib/store.svelte';
+  import type { MountedFileView, MountsListResponse } from '../lib/types';
   import MentionMenu from './shared/MentionMenu.svelte';
   import EmptyState from './ui/EmptyState.svelte';
 
@@ -10,6 +13,7 @@
   let busyEntryId = $state<string | null>(null);
   let mentionQuery = $state<string | null>(null);
   let mentionIdx = $state(0);
+  let remoteMentionFiles = $state<MountedFileView[] | null>(null);
 
   function topicFor(id: string): string {
     return pinTopics[id] ?? 'architecture';
@@ -35,7 +39,39 @@
     }
   }
 
-  const fileMatches = $derived(mentionQuery !== null ? filterMountFiles(app.mounts?.files, mentionQuery, 8) : []);
+  const fileMatches = $derived.by(() => {
+    if (mentionQuery === null) return [];
+    if (remoteMentionFiles !== null) return filterMountFiles(remoteMentionFiles, mentionQuery, 8);
+    return filterMountFiles(app.mounts?.files, mentionQuery, 8);
+  });
+
+  $effect(() => {
+    const q = mentionQuery;
+    if (q === null) {
+      remoteMentionFiles = null;
+      return;
+    }
+    if (!app.mountsFilesPage.has_more && q.trim() === '') {
+      remoteMentionFiles = null;
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      const qs = buildOffsetQuery({
+        limit: 20,
+        offset: 0,
+        extra: { scope: 'mounted', q: q.trim() || undefined },
+      });
+      const res = await apiFetch<MountsListResponse>(`/api/v1/mounts${qs}`).catch(() => null);
+      if (!cancelled && res) {
+        remoteMentionFiles = res.files ?? [];
+      }
+    }, 120);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  });
 
   function updateMention(val: string) {
     const trig = parseComposerTrigger(val, false);

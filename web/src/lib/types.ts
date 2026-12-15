@@ -1,3 +1,7 @@
+import type { CursorPageMeta, OffsetPageMeta } from './pagination.js';
+
+export type { CursorPageMeta, OffsetPageMeta };
+
 export type ThemeMode = 'mocha' | 'latte';
 export type AppView = 'chat' | 'settings';
 export type SettingsTab = 'general' | 'models' | 'mcp' | 'skills' | 'safety' | 'doctor';
@@ -11,11 +15,19 @@ export type WorkbenchTab =
   | 'preview';
 export type AccessMode = 'rw' | 'guarded' | 'ro' | 'ignored';
 export type GovernanceMode = 'code' | 'plan' | 'review';
+export type ProcessDisplayMode = 'compact' | 'detailed' | 'clean';
 
 export interface TurnActivity {
   phase: string;
   detail?: string;
   tool?: string;
+  provider?: string;
+  model?: string;
+  step?: number;
+  message_count?: number;
+  est_tokens?: number;
+  prompt_preview?: string;
+  channel?: 'chat' | 'background' | 'crew' | string;
   started_at?: number;
   last_activity_at?: number;
   turn_id?: string;
@@ -213,7 +225,9 @@ export interface MountsListResponse {
   workspace: string;
   mode: GovernanceMode;
   files: MountedFileView[];
+  files_page?: OffsetPageMeta;
   unmounted_files?: MountedFileView[];
+  unmounted_page?: OffsetPageMeta;
   leases: LeaseInfo[] | null;
   builtin_patterns: string[];
   custom_rules: IgnoreRule[] | null;
@@ -285,8 +299,14 @@ export interface ClarificationQuestion {
 
 export interface ChatTimelineItem {
   id: string;
+  seq?: number;
   kind: 'user' | 'assistant' | 'tool' | 'notice' | 'condensation' | 'error' | 'paused';
   role?: string;
+  visibility?: 'visible' | 'process' | 'internal';
+  channel?: 'chat' | 'background';
+  provider?: string;
+  model?: string;
+  contextInjections?: string[];
   content: string;
   reasoning?: string;
   toolCalls?: ToolCallItem[];
@@ -353,6 +373,7 @@ export interface DiffTurnView {
 
 export interface DiffsResponse {
   turns: DiffTurnView[];
+  page?: OffsetPageMeta;
   git_status: string;
   git_diff: string;
 }
