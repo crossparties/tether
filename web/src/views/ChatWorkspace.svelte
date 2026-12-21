@@ -156,14 +156,6 @@
             </button>
           {/each}
         </div>
-        <button
-          type="button"
-          class="btn btn-sm"
-          disabled={app.compacting || app.turnActive}
-          onclick={() => app.compactNow()}
-        >
-          {app.compacting ? 'Compacting…' : 'Compact'}
-        </button>
         <button type="button" class="btn btn-sm btn-warn" onclick={() => (app.btwOpen = !app.btwOpen)}>/btw</button>
       </div>
     </div>
@@ -234,6 +226,7 @@
 
 <style>
   .ws-split {
+    position: relative;
     display: flex;
     height: 100%;
     min-height: 0;
@@ -292,6 +285,18 @@
     }
   }
 
+  @media (max-width: 768px) {
+    .workbench-pane {
+      position: absolute;
+      inset: 0;
+      z-index: 45;
+      width: 100%;
+      flex: none;
+      background: var(--bg-panel);
+      border-top: 1px solid var(--border-subtle);
+    }
+  }
+
   .chat-col {
     width: 100%;
     display: flex;
@@ -308,9 +313,9 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     flex-wrap: wrap;
-    padding: 6px 12px;
+    padding: 4px 12px;
     background: var(--bg-panel);
     border-bottom: 1px solid var(--border-subtle);
   }

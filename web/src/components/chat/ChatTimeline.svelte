@@ -25,7 +25,9 @@
 
   const displayTimeline = $derived.by(() => groupTimelineEntries(app.timeline, app.processDisplayMode));
   const hiddenProcessCount = $derived(
-    app.processDisplayMode === 'clean' ? countHiddenProcessEntries(app.timeline) : 0
+    app.processDisplayMode === 'clean'
+      ? Math.max(countHiddenProcessEntries(app.timeline), app.hiddenProcessCount)
+      : 0
   );
   const persistedCount = $derived(
     app.timeline.filter((m) => typeof m.seq === 'number' && m.seq > 0).length
@@ -181,9 +183,14 @@
             </summary>
             <div class="tg-list">
               {#each entry.items as titem (titem.id)}
+                {@const resolvedToolName =
+                  titem.toolName || (titem.toolCallId && entry.toolNameByCallId[titem.toolCallId]) || titem.toolCallId || 'tool'}
                 <div class="tg-item">
                   <div class="mono tg-id">
-                    {(titem.toolCallId && entry.toolNameByCallId[titem.toolCallId]) || titem.toolCallId || 'tool'}
+                    <span>{resolvedToolName}</span>
+                    {#if titem.targetPath}
+                      <span class="tg-path"> · {titem.targetPath}</span>
+                    {/if}
                   </div>
                   <pre class="tool-pre mono">{titem.content}</pre>
                 </div>
@@ -239,7 +246,7 @@
                   disabled={app.turnActive}
                   onclick={() => app.sendChat('continue')}
                 >
-                  Lanjutkan
+                  Continue
                 </button>
               </div>
             </div>
@@ -566,6 +573,14 @@
     font-size: 12px;
     color: var(--text-muted);
     margin-bottom: 4px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px;
+  }
+
+  .tg-path {
+    color: var(--subtext);
+    word-break: break-all;
   }
 
   .tool-pre {

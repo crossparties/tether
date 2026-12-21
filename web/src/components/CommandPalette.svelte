@@ -46,6 +46,8 @@
       { id: 'tab-files', group: 'Panel', label: `Workspace Files (${app.mountsFilesPage.total || (app.mounts?.files?.length ?? 0)} mounted)`, hint: '/files', run: () => { app.filesSubView = 'mounted'; openTab('files'); } },
       { id: 'tab-diffs', group: 'Panel', label: 'Changes & 1-Click Undo', hint: '/changes', run: () => openTab('diffs') },
       { id: 'tab-planner', group: 'Panel', label: 'Plan, Tasks & Decisions', hint: 'plan', run: () => openTab('planner') },
+      { id: 'tab-usage', group: 'Panel', label: 'Usage & Process Observatory', hint: '/usage', run: () => { void app.refreshTelemetry(true); openTab('usage'); } },
+      { id: 'tab-inspect-db', group: 'Engine', label: 'SQLite & Cache v2 Observatory', hint: '/inspect db', run: () => { void app.refreshTelemetry(true); openTab('usage'); } },
       { id: 'tab-term', group: 'Panel', label: 'Interactive Terminal', hint: 'Ctrl+`', run: () => openTab('terminal') },
       { id: 'tab-preview', group: 'Panel', label: 'HTML Preview', hint: 'preview', run: () => openTab('preview') },
 

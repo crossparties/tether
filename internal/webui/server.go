@@ -174,6 +174,12 @@ func NewServer(cfg Config) (*Server, error) {
 	s.warmCacheEnabled.Store(cfg.WarmCacheEnabled)
 
 	initialSlot.bindRunner(s)
+	// Lazy non-blocking retention prune for .tether/telemetry.db (never runs in `tether hook`).
+	if cfg.Engine != nil {
+		go func(e *core.Engine) {
+			_, _ = e.PruneTelemetry(core.DefaultTelemetryRetentionDays, core.DefaultTelemetryMaxRowsPerThread)
+		}(cfg.Engine)
+	}
 	s.warmStop = s.startWarmCacheScheduler(cfg.WarmSweepInterval)
 	s.mux = s.buildMux()
 	s.handler = s.authMiddleware(s.mux)
@@ -336,7 +342,7 @@ func (s *Server) buildMux() *http.ServeMux {
 	mux.HandleFunc("GET /", s.handleSPAOrBootstrap)
 
 	// Auth API
-	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	mux.HandleFunc("GET /api/v1/health", s.withSlot(s.handleHealth))
 	mux.HandleFunc("GET /api/v1/auth/session", s.handleAuthSession)
 
 	// Multiplexed SSE & Pure-Go PTY WebSocket
@@ -344,78 +350,94 @@ func (s *Server) buildMux() *http.ServeMux {
 	mux.HandleFunc("GET /api/v1/terminal/ws", s.handleTerminalWS)
 
 	// Setup, Keys, Project & Multi-Workspace Pool
-	mux.HandleFunc("GET /api/v1/setup/status", s.handleSetupStatus)
-	mux.HandleFunc("POST /api/v1/keys/probe", s.handleKeysProbe)
-	mux.HandleFunc("PUT /api/v1/keys", s.handleKeysPut)
-	mux.HandleFunc("GET /api/v1/project", s.handleProjectGet)
+	mux.HandleFunc("GET /api/v1/setup/status", s.withSlot(s.handleSetupStatus))
+	mux.HandleFunc("POST /api/v1/keys/probe", s.withSlot(s.handleKeysProbe))
+	mux.HandleFunc("PUT /api/v1/keys", s.withSlot(s.handleKeysPut))
+	mux.HandleFunc("GET /api/v1/project", s.withSlot(s.handleProjectGet))
 	mux.HandleFunc("POST /api/v1/project/open", s.handleProjectOpen)
-	mux.HandleFunc("GET /api/v1/project/browse", s.handleProjectBrowse)
+	mux.HandleFunc("GET /api/v1/project/browse", s.withSlot(s.handleProjectBrowse))
 	mux.HandleFunc("GET /api/v1/workspaces", s.handleWorkspacesList)
 	mux.HandleFunc("POST /api/v1/workspaces/open", s.handleWorkspacesOpen)
 	mux.HandleFunc("DELETE /api/v1/workspaces/{id}", s.handleWorkspacesDelete)
 
 	// Mounts, Files & Ignore
-	mux.HandleFunc("GET /api/v1/mounts", s.handleMountsList)
-	mux.HandleFunc("PATCH /api/v1/mounts/mode", s.handleMountsModePatch)
-	mux.HandleFunc("GET /api/v1/files/content", s.handleFileContent)
-	mux.HandleFunc("GET /api/v1/ignore", s.handleIgnoreGet)
-	mux.HandleFunc("POST /api/v1/ignore", s.handleIgnorePost)
-	mux.HandleFunc("POST /api/v1/ignore/test", s.handleIgnoreTest)
-	mux.HandleFunc("POST /api/v1/ignore/convert-gitignore", s.handleIgnoreConvertGitignore)
+	mux.HandleFunc("GET /api/v1/mounts", s.withSlot(s.handleMountsList))
+	mux.HandleFunc("PATCH /api/v1/mounts/mode", s.withSlot(s.handleMountsModePatch))
+	mux.HandleFunc("GET /api/v1/files/content", s.withSlot(s.handleFileContent))
+	mux.HandleFunc("GET /api/v1/ignore", s.withSlot(s.handleIgnoreGet))
+	mux.HandleFunc("POST /api/v1/ignore", s.withSlot(s.handleIgnorePost))
+	mux.HandleFunc("POST /api/v1/ignore/test", s.withSlot(s.handleIgnoreTest))
+	mux.HandleFunc("POST /api/v1/ignore/convert-gitignore", s.withSlot(s.handleIgnoreConvertGitignore))
 
 	// Chat, Threads & Side-chat
-	mux.HandleFunc("GET /api/v1/threads", s.handleThreadsList)
-	mux.HandleFunc("POST /api/v1/threads", s.handleThreadsCreateOrSelect)
-	mux.HandleFunc("GET /api/v1/threads/{id}/events", s.handleThreadEvents)
-	mux.HandleFunc("POST /api/v1/chat/send", s.handleChatSend)
-	mux.HandleFunc("POST /api/v1/chat/abort", s.handleChatAbort)
-	mux.HandleFunc("POST /api/v1/chat/btw", s.handleChatBtw)
-	mux.HandleFunc("POST /api/v1/chat/btw/promote", s.handleChatBtwPromote)
-	mux.HandleFunc("POST /api/v1/chat/btw/pin", s.handleChatBtwPin)
-	mux.HandleFunc("GET /api/v1/chat/approvals", s.handleChatApprovalsList)
-	mux.HandleFunc("POST /api/v1/chat/approval", s.handleChatApproval)
-	mux.HandleFunc("POST /api/v1/chat/compact", s.handleChatCompact)
+	mux.HandleFunc("GET /api/v1/threads", s.withSlot(s.handleThreadsList))
+	mux.HandleFunc("POST /api/v1/threads", s.withSlot(s.handleThreadsCreateOrSelect))
+	mux.HandleFunc("GET /api/v1/threads/{id}/events", s.withSlot(s.handleThreadEvents))
+	mux.HandleFunc("POST /api/v1/chat/send", s.withSlot(s.handleChatSend))
+	mux.HandleFunc("POST /api/v1/chat/abort", s.withSlot(s.handleChatAbort))
+	mux.HandleFunc("POST /api/v1/chat/btw", s.withSlot(s.handleChatBtw))
+	mux.HandleFunc("POST /api/v1/chat/btw/promote", s.withSlot(s.handleChatBtwPromote))
+	mux.HandleFunc("POST /api/v1/chat/btw/pin", s.withSlot(s.handleChatBtwPin))
+	mux.HandleFunc("GET /api/v1/chat/approvals", s.withSlot(s.handleChatApprovalsList))
+	mux.HandleFunc("POST /api/v1/chat/approval", s.withSlot(s.handleChatApproval))
+	mux.HandleFunc("POST /api/v1/chat/compact", s.withSlot(s.handleChatCompact))
 
 	// Crews
-	mux.HandleFunc("GET /api/v1/crews", s.handleCrewsList)
-	mux.HandleFunc("GET /api/v1/crews/{id}/messages", s.handleCrewMessages)
-	mux.HandleFunc("POST /api/v1/crews/{id}/abort", s.handleCrewAbort)
-	mux.HandleFunc("POST /api/v1/crews/{id}/release-lock", s.handleCrewReleaseLock)
+	mux.HandleFunc("GET /api/v1/crews", s.withSlot(s.handleCrewsList))
+	mux.HandleFunc("GET /api/v1/crews/{id}/messages", s.withSlot(s.handleCrewMessages))
+	mux.HandleFunc("POST /api/v1/crews/{id}/abort", s.withSlot(s.handleCrewAbort))
+	mux.HandleFunc("POST /api/v1/crews/{id}/release-lock", s.withSlot(s.handleCrewReleaseLock))
 
 	// Diffs & Safe 1-Click Undo
-	mux.HandleFunc("GET /api/v1/diffs", s.handleDiffsGet)
-	mux.HandleFunc("POST /api/v1/diffs/undo-turn", s.handleDiffsUndoTurn)
-	mux.HandleFunc("POST /api/v1/diffs/undo-file", s.handleDiffsUndoFile)
-	mux.HandleFunc("POST /api/v1/diffs/undo-crew", s.handleDiffsUndoCrew)
+	mux.HandleFunc("GET /api/v1/diffs", s.withSlot(s.handleDiffsGet))
+	mux.HandleFunc("POST /api/v1/diffs/undo-turn", s.withSlot(s.handleDiffsUndoTurn))
+	mux.HandleFunc("POST /api/v1/diffs/undo-file", s.withSlot(s.handleDiffsUndoFile))
+	mux.HandleFunc("POST /api/v1/diffs/undo-crew", s.withSlot(s.handleDiffsUndoCrew))
 
 	// Plan, Todos, Tokens & Grants
-	mux.HandleFunc("GET /api/v1/plan", s.handlePlanGet)
-	mux.HandleFunc("PUT /api/v1/plan", s.handlePlanPut)
-	mux.HandleFunc("POST /api/v1/plan/start-building", s.handlePlanStartBuilding)
-	mux.HandleFunc("GET /api/v1/todos", s.handleTodosList)
-	mux.HandleFunc("GET /api/v1/tokens", s.handleTokensGet)
-	mux.HandleFunc("GET /api/v1/grants", s.handleGrantsList)
-	mux.HandleFunc("DELETE /api/v1/grants", s.handleGrantsDelete)
+	mux.HandleFunc("GET /api/v1/plan", s.withSlot(s.handlePlanGet))
+	mux.HandleFunc("PUT /api/v1/plan", s.withSlot(s.handlePlanPut))
+	mux.HandleFunc("POST /api/v1/plan/start-building", s.withSlot(s.handlePlanStartBuilding))
+	mux.HandleFunc("GET /api/v1/todos", s.withSlot(s.handleTodosList))
+	mux.HandleFunc("GET /api/v1/tokens", s.withSlot(s.handleTokensGet))
+	mux.HandleFunc("GET /api/v1/telemetry/summary", s.withSlot(s.handleTelemetrySummary))
+	mux.HandleFunc("GET /api/v1/telemetry/traces", s.withSlot(s.handleTelemetryTraces))
+	mux.HandleFunc("POST /api/v1/telemetry/prune", s.withSlot(s.handleTelemetryPrune))
+	mux.HandleFunc("GET /api/v1/cache/status", s.withSlot(s.handleCacheStatus))
+	mux.HandleFunc("POST /api/v1/cache/reindex", s.withSlot(s.handleCacheReindex))
+	mux.HandleFunc("GET /api/v1/grants", s.withSlot(s.handleGrantsList))
+	mux.HandleFunc("DELETE /api/v1/grants", s.withSlot(s.handleGrantsDelete))
 
 	// Customize (/mcp, /skills, /memory), Settings & Doctor
-	mux.HandleFunc("GET /api/v1/mcp", s.handleMCPList)
-	mux.HandleFunc("POST /api/v1/mcp", s.handleMCPCreate)
-	mux.HandleFunc("PATCH /api/v1/mcp/{name}", s.handleMCPPatch)
-	mux.HandleFunc("DELETE /api/v1/mcp/{name}", s.handleMCPDelete)
-	mux.HandleFunc("POST /api/v1/mcp/test", s.handleMCPTest)
-	mux.HandleFunc("POST /api/v1/mcp/import", s.handleMCPImport)
-	mux.HandleFunc("POST /api/v1/mcp/{name}/toggle", s.handleMCPToggle)
+	mux.HandleFunc("GET /api/v1/mcp", s.withSlot(s.handleMCPList))
+	mux.HandleFunc("POST /api/v1/mcp", s.withSlot(s.handleMCPCreate))
+	mux.HandleFunc("PATCH /api/v1/mcp/{name}", s.withSlot(s.handleMCPPatch))
+	mux.HandleFunc("DELETE /api/v1/mcp/{name}", s.withSlot(s.handleMCPDelete))
+	mux.HandleFunc("POST /api/v1/mcp/test", s.withSlot(s.handleMCPTest))
+	mux.HandleFunc("POST /api/v1/mcp/import", s.withSlot(s.handleMCPImport))
+	mux.HandleFunc("POST /api/v1/mcp/resync", s.withSlot(s.handleMCPResync))
+	mux.HandleFunc("POST /api/v1/mcp/{name}/toggle", s.withSlot(s.handleMCPToggle))
 
-	mux.HandleFunc("GET /api/v1/skills", s.handleSkillsList)
-	mux.HandleFunc("PUT /api/v1/skills", s.handleSkillsPut)
-	mux.HandleFunc("GET /api/v1/memory", s.handleMemoryGet)
-	mux.HandleFunc("POST /api/v1/memory", s.handleMemoryPost)
-	mux.HandleFunc("DELETE /api/v1/memory", s.handleMemoryDelete)
-	mux.HandleFunc("GET /api/v1/settings", s.handleSettingsGet)
-	mux.HandleFunc("PUT /api/v1/settings", s.handleSettingsPut)
-	mux.HandleFunc("POST /api/v1/doctor", s.handleDoctorPost)
+	mux.HandleFunc("GET /api/v1/skills", s.withSlot(s.handleSkillsList))
+	mux.HandleFunc("PUT /api/v1/skills", s.withSlot(s.handleSkillsPut))
+	mux.HandleFunc("GET /api/v1/memory", s.withSlot(s.handleMemoryGet))
+	mux.HandleFunc("POST /api/v1/memory", s.withSlot(s.handleMemoryPost))
+	mux.HandleFunc("DELETE /api/v1/memory", s.withSlot(s.handleMemoryDelete))
+	mux.HandleFunc("GET /api/v1/settings", s.withSlot(s.handleSettingsGet))
+	mux.HandleFunc("PUT /api/v1/settings", s.withSlot(s.handleSettingsPut))
+	mux.HandleFunc("POST /api/v1/doctor", s.withSlot(s.handleDoctorPost))
 
 	return mux
+}
+
+func (s *Server) withSlot(h func(*WorkspaceSlot, http.ResponseWriter, *http.Request)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		slot, ok := s.slotForRequest(w, r)
+		if !ok {
+			return
+		}
+		h(slot, w, r)
+	}
 }
 
 func (s *Server) handleSPAOrBootstrap(w http.ResponseWriter, r *http.Request) {

@@ -238,7 +238,13 @@ func (e *Engine) CloseCrewSession(crewID, status, summary string) error {
 	if strings.TrimSpace(status) == "" {
 		status = "closed"
 	}
-	_, err := e.writeDB.Exec(`
+	cid := strings.TrimSpace(crewID)
+	tx, err := e.writeDB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`
 		UPDATE crew_sessions
 		SET status = ?,
 		    summary = CASE WHEN ? <> '' THEN ? ELSE summary END,
@@ -246,8 +252,11 @@ func (e *Engine) CloseCrewSession(crewID, status, summary string) error {
 		    lease_expires_at = NULL,
 		    closed_at = CURRENT_TIMESTAMP
 		WHERE id = ?
-	`, status, summary, summary, strings.TrimSpace(crewID))
-	return err
+	`, status, summary, summary, cid); err != nil {
+		return err
+	}
+	_, _ = tx.Exec(`DELETE FROM crew_leases WHERE crew_id = ?`, cid)
+	return tx.Commit()
 }
 
 func encodeLeaseFilesJSON(files []string) string {

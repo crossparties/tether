@@ -377,7 +377,23 @@ func (m Model) renderZoneC(width, maxAllowedRows int) []string {
 		modeColor = ContextIdent
 	}
 	modelLabel := nonEmpty(m.ModelName, "deepseek-chat")
-	rightMeta := FgHex(MutedMeta, modelLabel+" · ") + FgHex(modeColor, strings.ToLower(m.Mode)) + "  "
+	teleBadge := ""
+	if m.Bridge != nil && m.Bridge.TelemetryBadge != nil {
+		if b := strings.TrimSpace(m.Bridge.TelemetryBadge()); b != "" {
+			teleBadge = b + " · "
+		}
+	}
+	modeTag := FgHex(modeColor, strings.ToLower(m.Mode)) + "  "
+	rightMeta := FgHex(MutedMeta, teleBadge+modelLabel+" · ") + modeTag
+	// On narrow terminals, drop telemetry badge first, then model name, while keeping plan/code mode visible.
+	if ui.VisibleLen(rightMeta) > max(10, width-18) {
+		noTele := FgHex(MutedMeta, modelLabel+" · ") + modeTag
+		if ui.VisibleLen(noTele) <= max(10, width-14) {
+			rightMeta = noTele
+		} else {
+			rightMeta = modeTag
+		}
+	}
 
 	out = append(out, PadOrTruncate(alignLeftRight(FgHex(MutedMeta, leftHint), rightMeta, width), width))
 	return out

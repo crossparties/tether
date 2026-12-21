@@ -833,7 +833,7 @@ func (slot *WorkspaceSlot) startChatTurn(s *Server, prompt, threadID string) (st
 	promptSummary := harness.SanitizeBriefText(prompt, 160)
 	initialAct := harness.TurnActivity{
 		Phase:          "calling_llm",
-		Detail:         fmt.Sprintf("Waiting for %s…", run.ModelName()),
+		Detail:         "Analyzing request…",
 		StartedAt:      nowMs,
 		LastActivityAt: nowMs,
 	}

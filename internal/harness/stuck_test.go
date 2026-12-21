@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -673,5 +675,723 @@ func TestCommandFamilySpinWarnsAndPauses(t *testing.T) {
 	}
 	if !foundUserVisible || !foundToolProcess {
 		t.Fatalf("expected persisted visibility flags (user=%v, tool=%v)", foundUserVisible, foundToolProcess)
+	}
+}
+
+func TestDuplicateInspectionShortCircuitAndLiveActivityPreservation(t *testing.T) {
+	t.Setenv("TETHER_CONFIG_DIR", t.TempDir())
+	ws := t.TempDir()
+	eng, err := core.NewEngine(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	// Verify MCP tool formatting includes server, tool, and key argument.
+	gotFmt := FormatToolActivity("mcp_serena__find_symbol", map[string]any{
+		"name_path_pattern": "FindMailboxByID",
+	})
+	if gotFmt != "serena: find_symbol (FindMailboxByID)" {
+		t.Fatalf("unexpected MCP FormatToolActivity: %q", gotFmt)
+	}
+
+	var llmCalls atomic.Int32
+	var execCount atomic.Int32
+	var sawSkippedWarning atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		n := llmCalls.Add(1)
+		var body struct {
+			Messages []chatMessage `json:"messages"`
+		}
+		_ = json.NewDecoder(req.Body).Decode(&body)
+		if n == 3 {
+			for _, m := range body.Messages {
+				if m.Role == "tool" && strings.Contains(m.Content, "Duplicate command skipped") {
+					sawSkippedWarning.Store(true)
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch n {
+		case 1, 2:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []map[string]any{{
+							"id":   "call_dup_" + string(rune('0'+n)),
+							"type": "function",
+							"function": map[string]any{
+								"name":      "run_command",
+								"arguments": `{"command":"cd /tmp && grep -rn \"ListThreads\" controller.go"}`,
+							},
+						}},
+					},
+				}},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": "Synthesized answer.",
+					},
+				}},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	r := NewRunner(eng, Config{
+		Provider: "deepseek",
+		BaseURL:  srv.URL,
+		APIKey:   "sk-test",
+		Model:    "deepseek-chat",
+		Out:      &bytes.Buffer{},
+	})
+	var actMu sync.Mutex
+	var details []string
+	r.SetOnEvent(func(kind, detail string) {
+		if kind == "turn.activity" {
+			var a TurnActivity
+			if json.Unmarshal([]byte(detail), &a) == nil {
+				actMu.Lock()
+				details = append(details, a.Detail)
+				actMu.Unlock()
+			}
+		}
+	})
+	r.execTool = func(tc toolCall) string {
+		execCount.Add(1)
+		return "78:func ListThreads() {}"
+	}
+
+	reply, err := r.Run(context.Background(), "Inspect ListThreads")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if reply != "Synthesized answer." {
+		t.Fatalf("unexpected reply: %q", reply)
+	}
+	if got := execCount.Load(); got != 1 {
+		t.Fatalf("expected duplicate inspection command to execute only once, executed %d times", got)
+	}
+	if !sawSkippedWarning.Load() {
+		t.Fatalf("expected concise Duplicate command skipped warning on 2nd repeat")
+	}
+
+	actMu.Lock()
+	defer actMu.Unlock()
+	sawConcreteStep := false
+	for _, d := range details {
+		if strings.HasPrefix(d, "Waiting for deepseek-chat") {
+			t.Fatalf("live activity detail was overwritten with generic %q (all=%v)", d, details)
+		}
+		if strings.Contains(d, "Analyzing: Running $ cd /tmp") {
+			sawConcreteStep = true
+		}
+	}
+	if !sawConcreteStep {
+		t.Fatalf("expected concrete step detail describing previous tool, got: %v", details)
+	}
+}
+
+func TestMidTurnCondensationResetsDuplicateReadCacheAndStuckCount(t *testing.T) {
+	t.Setenv("TETHER_CONFIG_DIR", t.TempDir())
+	ws := t.TempDir()
+	eng, err := core.NewEngine(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	bigPadding := strings.Repeat("x", 9000)
+	var llmCalls atomic.Int32
+	var mailboxReads atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var body struct {
+			Tools    []any         `json:"tools"`
+			Messages []chatMessage `json:"messages"`
+		}
+		_ = json.NewDecoder(req.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		// Condensation summarizer call passes no tools.
+		if len(body.Tools) == 0 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{"role": "assistant", "content": "## Condensed Summary\nEarlier reads summarized."},
+				}},
+			})
+			return
+		}
+		n := llmCalls.Add(1)
+		switch {
+		case n == 1:
+			// Initial read of mailbox.go
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []map[string]any{{
+							"id":       "c1",
+							"type":     "function",
+							"function": map[string]any{"name": "read_file", "arguments": `{"path":"mailbox.go"}`},
+						}},
+					},
+				}},
+			})
+		case n >= 2 && n <= 8:
+			// Inflate context so mid-turn condensation triggers.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []map[string]any{{
+							"id":       "c_big_" + string(rune('0'+n)),
+							"type":     "function",
+							"function": map[string]any{"name": "read_file", "arguments": `{"path":"big_` + string(rune('0'+n)) + `.go"}`},
+						}},
+					},
+				}},
+			})
+		case n == 9:
+			// Re-read mailbox.go after condensation evicted the earlier read.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []map[string]any{{
+							"id":       "c_reread",
+							"type":     "function",
+							"function": map[string]any{"name": "read_file", "arguments": `{"path":"mailbox.go"}`},
+						}},
+					},
+				}},
+			})
+		default:
+			// Verify the post-condensation re-read was NOT wrongfully skipped as duplicate.
+			for _, m := range body.Messages {
+				if m.Role == "tool" && m.ToolCallID == "c_reread" && strings.Contains(m.Content, "Duplicate call skipped") {
+					t.Errorf("re-read after mid-turn condensation was wrongfully blocked as duplicate!")
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message":       map[string]any{"role": "assistant", "content": "Done after condense."},
+				}},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	r := NewRunner(eng, Config{
+		Provider:            "deepseek",
+		BaseURL:             srv.URL,
+		APIKey:              "sk-test",
+		Model:               "deepseek-chat",
+		ContextWindow: 4000,
+		Out:                 &bytes.Buffer{},
+	})
+	r.execTool = func(tc toolCall) string {
+		if strings.Contains(tc.Function.Arguments, "mailbox.go") {
+			mailboxReads.Add(1)
+			return "package modules // mailbox"
+		}
+		return bigPadding
+	}
+
+	ans, err := r.Run(context.Background(), "Analyze mailbox")
+	if err != nil {
+		t.Fatalf("Run failed after mid-turn condensation: %v", err)
+	}
+	if ans != "Done after condense." {
+		t.Fatalf("unexpected answer: %q", ans)
+	}
+	if mailboxReads.Load() != 2 {
+		t.Fatalf("expected mailbox.go to execute fresh after condensation (2 reads total), got %d", mailboxReads.Load())
+	}
+}
+
+func TestReadOnlyFileSpinConvergesToForcedSynthesisWithoutStuckError(t *testing.T) {
+	t.Setenv("TETHER_CONFIG_DIR", t.TempDir())
+	ws := t.TempDir()
+	eng, err := core.NewEngine(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	var step atomic.Int32
+	var sawFileSpinWarning, sawSynthesisCall bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		n := step.Add(1)
+		var body struct {
+			Tools    []any         `json:"tools"`
+			Messages []chatMessage `json:"messages"`
+		}
+		_ = json.NewDecoder(req.Body).Decode(&body)
+		for _, m := range body.Messages {
+			if m.Role == "tool" && strings.Contains(m.Content, "inspected postgres.go 8 times") {
+				sawFileSpinWarning = true
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		// When tools are omitted for forced synthesis, deliver the final answer cleanly.
+		if len(body.Tools) == 0 {
+			sawSynthesisCall = true
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{"role": "assistant", "content": "Complete audit synthesized from postgres.go."},
+				}},
+			})
+			return
+		}
+		// Simulate micro-varying grep patterns on the same file (never repeating exact pattern).
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "tool_calls",
+				"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []map[string]any{{
+						"id":   fmt.Sprintf("g_%d", n),
+						"type": "function",
+						"function": map[string]any{
+							"name":      "grep",
+							"arguments": fmt.Sprintf(`{"path":"postgres.go","pattern":"fn_%d"}`, n),
+						},
+					}},
+				},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	r := NewRunner(eng, Config{
+		Provider: "deepseek",
+		BaseURL:  srv.URL,
+		APIKey:   "sk-test",
+		Model:    "deepseek-chat",
+		Out:      &bytes.Buffer{},
+	})
+	r.execTool = func(tc toolCall) string {
+		return "postgres.go:10: matched " + tc.Function.Arguments
+	}
+
+	ans, err := r.Run(context.Background(), "Audit postgres.go")
+	if err != nil {
+		t.Fatalf("expected forced synthesis instead of StuckError on read-only file spin, got err: %v", err)
+	}
+	if ans != "Complete audit synthesized from postgres.go." {
+		t.Fatalf("unexpected answer: %q", ans)
+	}
+	if !sawFileSpinWarning || !sawSynthesisCall {
+		t.Fatalf("expected file-spin warning and forced tool-free synthesis (warn=%v synth=%v)", sawFileSpinWarning, sawSynthesisCall)
+	}
+}
+
+func TestCondenserPreservesInspectedFilesListAndAvoidsAmnesia(t *testing.T) {
+	span := []chatMessage{
+		{Role: "user", Content: "Audit FE"},
+		{
+			Role: "assistant",
+			ToolCalls: []toolCall{
+				{Function: functionCall{Name: "read_file", Arguments: `{"path":"fe/src/lib/api/client.ts"}`}},
+				{Function: functionCall{Name: "grep", Arguments: `{"path":"fe/src/lib/stores/auth.svelte.ts","pattern":"token"}`}},
+			},
+		},
+		{Role: "tool", Content: "client.ts content"},
+		{Role: "tool", Content: "auth.svelte.ts match"},
+	}
+	files := collectInspectedFiles(span)
+	joined := strings.Join(files, ",")
+	if !strings.Contains(joined, "fe/src/lib/api/client.ts") || !strings.Contains(joined, "fe/src/lib/stores/auth.svelte.ts") {
+		t.Fatalf("collectInspectedFiles missed inspected paths: %v", files)
+	}
+
+	// Carry forward across a prior summary message.
+	span2 := []chatMessage{
+		{Role: "user", Content: "[Episodic Condensation Summary]\n1. Goal: Audit FE\n2. Modified Files & Line State: None\n3. Active Errors: None\n4. Rejected/Undone Changes: None\n5. Next Step: Deliver\n\n" + inspectedFilesPrefix + "fe/src/lib/api/client.ts"},
+		{Role: "assistant", ToolCalls: []toolCall{{Function: functionCall{Name: "read_file", Arguments: `{"path":"fe/src/app.css"}`}}}},
+	}
+	files2 := collectInspectedFiles(span2)
+	joined2 := strings.Join(files2, ",")
+	if !strings.Contains(joined2, "fe/src/lib/api/client.ts") || !strings.Contains(joined2, "fe/src/app.css") {
+		t.Fatalf("expected prior inspected files to carry forward across condensations: %v", files2)
+	}
+}
+
+func TestReadOnlyBudgetCapsExplorationInTurnGuard(t *testing.T) {
+	eng, err := core.NewEngine(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	r := NewRunner(eng, Config{})
+	defer r.Close()
+
+	g := newTurnGuard()
+	var gotTrig *stuckTrigger
+	var sawNudge bool
+	for step := 1; step <= defaultReadOnlyCapStep+2; step++ {
+		msg := chatMessage{
+			Role: "assistant",
+			ToolCalls: []toolCall{{
+				ID:       fmt.Sprintf("ro_%d", step),
+				Function: functionCall{Name: "glob", Arguments: fmt.Sprintf(`{"pattern":"pkg_%d/*.go"}`, step)},
+			}},
+		}
+		msgs, trig := g.ObserveStep(r, msg, []toolOutcome{{text: fmt.Sprintf("pkg_%d/main.go // %d bytes of distinct code", step, step)}}, []bool{false})
+		if len(msgs) > 0 && strings.Contains(msgs[0].Content, "35+ read-only exploration steps") {
+			sawNudge = true
+		}
+		if trig != nil {
+			gotTrig = trig
+			break
+		}
+	}
+	if !sawNudge {
+		t.Fatalf("expected read-only exploration nudge at step %d", defaultReadOnlyNudgeStep)
+	}
+	if gotTrig == nil || gotTrig.kind != "read_budget" || !gotTrig.readOnly {
+		t.Fatalf("expected read_budget readOnly trigger at cap %d, got: %+v", defaultReadOnlyCapStep, gotTrig)
+	}
+}
+
+func TestSemicolonInspectionShellPreservesDedupReadOnlyAndEventSeq(t *testing.T) {
+	// Verify security boundaries remain strict when allowing semicolon-separated read-only chains.
+	if !isInspectionShellCommand(`{"command":"cd /tmp/fe && grep -rn \"effect_root\" node_modules/svelte/src/index-client.js 2>/dev/null; echo \"---\"; grep -rn \"effect_root\" node_modules/svelte/src/internal/index.js"}`) {
+		t.Fatal("expected semicolon-chained read-only grep + echo command to count as inspection")
+	}
+	if !isInspectionShellCommand(`{"command":"cd /tmp/fe && sed -n '88,130p' pkg/a.go; echo \"===\"; cat pkg/b.go | head -10"}`) {
+		t.Fatal("expected sed -n + echo + cat pipe chain to count as inspection")
+	}
+	for _, unsafe := range []string{
+		`{"command":"ls -la; rm -rf tmpdir"}`,
+		`{"command":"grep foo bar.go; find . -exec rm {} +"}`,
+		`{"command":"echo ok; sed -i 's/a/b/' foo.go"}`,
+		`{"command":"grep a b > out.txt"}`,
+		`{"command":"awk 'BEGIN{system(\"id\")}' file.txt"}`,
+	} {
+		if isInspectionShellCommand(unsafe) {
+			t.Fatalf("security boundary breached: expected isInspectionShellCommand(%s) = false", unsafe)
+		}
+	}
+
+	// Non-piped semicolon chain must share a command family stem on the left query.
+	c1 := `{"command":"cd /tmp/repo && grep -rn \"effect_root\" src/a.go; echo \"1\""}`
+	c2 := `{"command":"cd /tmp/repo && grep -rn \"effect_root\" src/a.go; echo \"2\""}`
+	if f1, f2 := commandFamilySignature("run_command", c1), commandFamilySignature("run_command", c2); f1 == "" || f1 != f2 {
+		t.Fatalf("expected matching semicolon commandFamilySignature, got %q vs %q", f1, f2)
+	}
+
+	t.Setenv("TETHER_CONFIG_DIR", t.TempDir())
+	ws := t.TempDir()
+	eng, err := core.NewEngine(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	var llmCalls, execCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		n := llmCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n <= 2 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []map[string]any{{
+							"id":   fmt.Sprintf("semi_%d", n),
+							"type": "function",
+							"function": map[string]any{
+								"name":      "run_command",
+								"arguments": `{"command":"grep -rn \"FindMailbox\" src/repo.go; echo \"---\"; tail -5 src/repo.go"}`,
+							},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": "Done after semicolon dedup."},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	r := NewRunner(eng, Config{
+		Provider: "deepseek",
+		BaseURL:  srv.URL,
+		APIKey:   "sk-test",
+		Model:    "deepseek-chat",
+		Out:      &bytes.Buffer{},
+	})
+	r.execTool = func(tc toolCall) string {
+		execCount.Add(1)
+		return strings.Repeat("src/repo.go:10: FindMailboxByID\n", 15)
+	}
+
+	reply, err := r.Run(context.Background(), "Inspect FindMailbox")
+	if err != nil || reply != "Done after semicolon dedup." {
+		t.Fatalf("Run = (%q, %v), want clean completion", reply, err)
+	}
+	if execCount.Load() != 1 {
+		t.Fatalf("expected 2nd semicolon inspection call to dedup-skip, executed %d times", execCount.Load())
+	}
+
+	traces, err := eng.ListStepTraces(r.ThreadID(), "", 10)
+	if err != nil || len(traces) < 2 {
+		t.Fatalf("ListStepTraces = (%d, %v), want >=2", len(traces), err)
+	}
+	var sawDedup, sawReadOnly, sawEventSeq bool
+	for _, tr := range traces {
+		if tr.EventSeq > 0 {
+			sawEventSeq = true
+		}
+		if tr.IsReadOnly {
+			sawReadOnly = true
+		}
+		if tr.WasDedupSkip && tr.SavedTokensEst > 0 {
+			sawDedup = true
+		}
+	}
+	if !sawEventSeq || !sawReadOnly || !sawDedup {
+		t.Fatalf("expected event_seq>0 (%v), is_readonly (%v), and dedup saved tokens (%v) across traces: %+v",
+			sawEventSeq, sawReadOnly, sawDedup, traces)
+	}
+}
+
+func TestVendorInspectionLoopTriggersEarlySynthesis(t *testing.T) {
+	t.Setenv("TETHER_CONFIG_DIR", t.TempDir())
+	ws := t.TempDir()
+	eng, err := core.NewEngine(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	var step atomic.Int32
+	var sawVendorWarn, sawSynth atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		n := step.Add(1)
+		var body struct {
+			Tools    []any         `json:"tools"`
+			Messages []chatMessage `json:"messages"`
+		}
+		_ = json.NewDecoder(req.Body).Decode(&body)
+		for _, m := range body.Messages {
+			if m.Role == "tool" && strings.Contains(m.Content, "third-party dependencies (node_modules)") {
+				sawVendorWarn.Store(true)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if len(body.Tools) == 0 {
+			sawSynth.Store(true)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{"role": "assistant", "content": "Stopped digging into node_modules and synthesized findings."},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "tool_calls",
+				"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []map[string]any{{
+						"id":   fmt.Sprintf("nm_%d", n),
+						"type": "function",
+						"function": map[string]any{
+							"name":      "run_command",
+							"arguments": fmt.Sprintf(`{"command":"cd /tmp/fe && grep -rn \"sym_%d\" node_modules/svelte/src/file_%d.js; echo \"---\""}`, n, n),
+						},
+					}},
+				},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	r := NewRunner(eng, Config{
+		Provider: "deepseek",
+		BaseURL:  srv.URL,
+		APIKey:   "sk-test",
+		Model:    "deepseek-chat",
+		Out:      &bytes.Buffer{},
+	})
+	r.execTool = func(tc toolCall) string {
+		return "match " + tc.Function.Arguments
+	}
+
+	ans, err := r.Run(context.Background(), "Fix Svelte composables")
+	if err != nil {
+		t.Fatalf("expected early vendor_spin synthesis without error, got: %v", err)
+	}
+	if !strings.Contains(ans, "Stopped digging into node_modules") {
+		t.Fatalf("unexpected reply: %q", ans)
+	}
+	if !sawVendorWarn.Load() || !sawSynth.Load() {
+		t.Fatalf("expected vendor warning (%v) and forced synthesis (%v)", sawVendorWarn.Load(), sawSynth.Load())
+	}
+	if gotSteps := step.Load(); gotSteps > defaultVendorInspectStuckLimit+2 {
+		t.Fatalf("expected vendor loop to cap by ~%d steps, ran %d steps", defaultVendorInspectStuckLimit, gotSteps)
+	}
+}
+
+func TestStuckPausePersistsVisiblePausedEventWithoutPollutingLLMRestore(t *testing.T) {
+	t.Setenv("TETHER_CONFIG_DIR", t.TempDir())
+	ws := t.TempDir()
+	eng, err := core.NewEngine(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "tool_calls",
+				"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []map[string]any{{
+						"id":   "repeat_mut",
+						"type": "function",
+						"function": map[string]any{
+							"name":      "run_command",
+							"arguments": `{"command":"npm run build"}`,
+						},
+					}},
+				},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	r := NewRunner(eng, Config{
+		Provider: "deepseek",
+		BaseURL:  srv.URL,
+		APIKey:   "sk-test",
+		Model:    "deepseek-chat",
+		Out:      &bytes.Buffer{},
+	})
+	r.execTool = func(tc toolCall) string {
+		return "exit error: exit status 2"
+	}
+
+	_, err = r.Run(context.Background(), "Build project")
+	var se *StuckError
+	if !errors.As(err, &se) {
+		t.Fatalf("expected StuckError pause, got: %v", err)
+	}
+
+	tid := r.ThreadID()
+	evs, err := eng.ListThreadEvents(tid, 50)
+	if err != nil {
+		t.Fatalf("ListThreadEvents: %v", err)
+	}
+	var sawPausedVisible bool
+	for _, ev := range evs {
+		if ev.Role == "paused" && ev.Visibility == "visible" && ev.Channel == "chat" {
+			sawPausedVisible = true
+		}
+	}
+	if !sawPausedVisible {
+		t.Fatalf("expected visible paused event persisted in conversation_events, got: %+v", evs)
+	}
+
+	// Reloading the thread into a fresh Runner must NOT inject the paused UI card into LLM history.
+	r2 := NewRunner(eng, Config{Out: &bytes.Buffer{}})
+	if err := r2.LoadThread(tid); err != nil {
+		t.Fatalf("LoadThread: %v", err)
+	}
+	r2.mu.RLock()
+	restored := append([]chatMessage(nil), r2.history...)
+	r2.mu.RUnlock()
+	for _, m := range restored {
+		if strings.Contains(m.Content, "Tether menjeda loop") || m.Role == "paused" {
+			t.Fatalf("paused UI event leaked into LLM restored history: %+v", m)
+		}
+	}
+}
+
+func TestShellGrepSpinCapsDistinctWorkspaceGreps(t *testing.T) {
+	t.Setenv("TETHER_CONFIG_DIR", t.TempDir())
+	ws := t.TempDir()
+	eng, err := core.NewEngine(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	var step atomic.Int32
+	var sawSynth atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		n := step.Add(1)
+		var body struct {
+			Tools []any `json:"tools"`
+		}
+		_ = json.NewDecoder(req.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		if len(body.Tools) == 0 {
+			sawSynth.Store(true)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{"role": "assistant", "content": "Shell grep spin synthesized cleanly."},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "tool_calls",
+				"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []map[string]any{{
+						"id":   fmt.Sprintf("sg_%d", n),
+						"type": "function",
+						"function": map[string]any{
+							"name":      "run_command",
+							"arguments": fmt.Sprintf(`{"command":"grep -rn \"pattern_%d\" src/mod_%d.go; echo \"ok\""}`, n, n),
+						},
+					}},
+				},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	r := NewRunner(eng, Config{
+		Provider: "deepseek",
+		BaseURL:  srv.URL,
+		APIKey:   "sk-test",
+		Model:    "deepseek-chat",
+		Out:      &bytes.Buffer{},
+	})
+	r.execTool = func(tc toolCall) string {
+		return "src/mod.go:1: match " + tc.Function.Arguments
+	}
+
+	ans, err := r.Run(context.Background(), "Inspect everything via shell")
+	if err != nil {
+		t.Fatalf("expected shell_grep_spin to synthesize cleanly, got err: %v", err)
+	}
+	if !sawSynth.Load() || ans != "Shell grep spin synthesized cleanly." {
+		t.Fatalf("expected synthesis, got synth=%v ans=%q", sawSynth.Load(), ans)
+	}
+	if got := step.Load(); got > defaultShellGrepStuckLimit+2 {
+		t.Fatalf("expected shell grep spin to stop around %d steps, got %d", defaultShellGrepStuckLimit, got)
 	}
 }

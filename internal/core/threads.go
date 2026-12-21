@@ -14,6 +14,7 @@ import (
 // ConversationThread represents a persistent multi-turn discussion thread in .tether/session.db.
 type ConversationThread struct {
 	ID          string `json:"id"`
+	SessionID   string `json:"session_id,omitempty"`
 	Workspace   string `json:"workspace"`
 	GitBranch   string `json:"git_branch"`
 	Title       string `json:"title"`
@@ -29,9 +30,14 @@ type ConversationEvent struct {
 	ID          int64  `json:"id"`
 	ThreadID    string `json:"thread_id"`
 	CrewID      string `json:"crew_id,omitempty"`
+	TurnID      string `json:"turn_id,omitempty"`
 	Seq         int    `json:"seq"`
 	Role        string `json:"role"`
 	UsageID     string `json:"usage_id"`
+	Visibility  string `json:"visibility,omitempty"`  // "visible" | "process" | "internal"
+	Channel     string `json:"channel,omitempty"`     // "chat" | "background"
+	ToolName    string `json:"tool_name,omitempty"`   // optional tool name for tool steps
+	TargetPath  string `json:"target_path,omitempty"` // optional canonical rel_path
 	PayloadJSON string `json:"payload_json"`
 	TokenEst    int    `json:"token_est"`
 	CreatedAt   string `json:"created_at"`
@@ -57,9 +63,9 @@ func (e *Engine) CreateThread(id, title, mode string) (ConversationThread, error
 		title = "Thread " + id[:min(8, len(id))]
 	}
 	_, err := e.writeDB.Exec(`
-		INSERT INTO conversation_threads (id, workspace, git_branch, title, mode, pinned_key_id)
-		VALUES (?, ?, ?, ?, ?, '')
-	`, id, e.Workspace, e.Branch, title, mode)
+		INSERT INTO conversation_threads (id, session_id, workspace, git_branch, title, mode, pinned_key_id)
+		VALUES (?, ?, ?, ?, ?, ?, '')
+	`, id, e.SessionID, e.Workspace, e.Branch, title, mode)
 	if err != nil {
 		return ConversationThread{}, err
 	}
@@ -82,9 +88,9 @@ func (e *Engine) EnsureThread(id, title string) (ConversationThread, error) {
 		title = "Main Thread"
 	}
 	_, err := e.writeDB.Exec(`
-		INSERT OR IGNORE INTO conversation_threads (id, workspace, git_branch, title, mode, pinned_key_id)
-		VALUES (?, ?, ?, ?, ?, '')
-	`, id, e.Workspace, e.Branch, title, e.GetMode())
+		INSERT OR IGNORE INTO conversation_threads (id, session_id, workspace, git_branch, title, mode, pinned_key_id)
+		VALUES (?, ?, ?, ?, ?, ?, '')
+	`, id, e.SessionID, e.Workspace, e.Branch, title, e.GetMode())
 	if err != nil {
 		return ConversationThread{}, err
 	}
@@ -98,12 +104,12 @@ func (e *Engine) GetThread(id string) (ConversationThread, error) {
 	}
 	var t ConversationThread
 	err := e.readDB.QueryRow(`
-		SELECT id, workspace, git_branch, title, mode, pinned_key_id,
+		SELECT id, COALESCE(session_id, ''), workspace, git_branch, title, mode, pinned_key_id,
 		       COALESCE(created_at, ''), COALESCE(updated_at, '')
 		FROM conversation_threads
 		WHERE id = ?
 	`, strings.TrimSpace(id)).Scan(
-		&t.ID, &t.Workspace, &t.GitBranch, &t.Title, &t.Mode, &t.PinnedKeyID,
+		&t.ID, &t.SessionID, &t.Workspace, &t.GitBranch, &t.Title, &t.Mode, &t.PinnedKeyID,
 		&t.CreatedAt, &t.UpdatedAt,
 	)
 	return t, err
@@ -129,7 +135,7 @@ func (e *Engine) ListThreadsPage(req pagination.OffsetRequest) (pagination.Offse
 		return pagination.OffsetPage[ConversationThread]{}, err
 	}
 	rows, err := e.readDB.Query(`
-		SELECT id, workspace, git_branch, title, mode, pinned_key_id,
+		SELECT id, COALESCE(session_id, ''), workspace, git_branch, title, mode, pinned_key_id,
 		       COALESCE(created_at, ''), COALESCE(updated_at, '')
 		FROM conversation_threads
 		ORDER BY updated_at DESC, created_at DESC, id DESC
@@ -144,7 +150,7 @@ func (e *Engine) ListThreadsPage(req pagination.OffsetRequest) (pagination.Offse
 	for rows.Next() {
 		var t ConversationThread
 		if err := rows.Scan(
-			&t.ID, &t.Workspace, &t.GitBranch, &t.Title, &t.Mode, &t.PinnedKeyID,
+			&t.ID, &t.SessionID, &t.Workspace, &t.GitBranch, &t.Title, &t.Mode, &t.PinnedKeyID,
 			&t.CreatedAt, &t.UpdatedAt,
 		); err != nil {
 			return pagination.OffsetPage[ConversationThread]{}, err
@@ -237,6 +243,7 @@ func (e *Engine) AppendThreadEvent(ev ConversationEvent) (ConversationEvent, err
 	} else {
 		ev.PayloadJSON = boundEventPayloadJSON(ev.PayloadJSON)
 	}
+	ev.Visibility, ev.Channel = resolveEventVisibilityAndChannel(ev.Role, ev.Visibility, ev.Channel, ev.PayloadJSON)
 	if ev.TokenEst <= 0 {
 		ev.TokenEst = (len(ev.PayloadJSON) + 3) / 4
 	}
@@ -248,9 +255,9 @@ func (e *Engine) AppendThreadEvent(ev ConversationEvent) (ConversationEvent, err
 	defer tx.Rollback()
 
 	if _, err := tx.Exec(`
-		INSERT OR IGNORE INTO conversation_threads (id, workspace, git_branch, title, mode, pinned_key_id)
-		VALUES (?, ?, ?, ?, ?, '')
-	`, ev.ThreadID, e.Workspace, e.Branch, "Thread "+ev.ThreadID[:min(8, len(ev.ThreadID))], e.GetMode()); err != nil {
+		INSERT OR IGNORE INTO conversation_threads (id, session_id, workspace, git_branch, title, mode, pinned_key_id)
+		VALUES (?, ?, ?, ?, ?, ?, '')
+	`, ev.ThreadID, e.SessionID, e.Workspace, e.Branch, "Thread "+ev.ThreadID[:min(8, len(ev.ThreadID))], e.GetMode()); err != nil {
 		return ConversationEvent{}, err
 	}
 
@@ -263,9 +270,12 @@ func (e *Engine) AppendThreadEvent(ev ConversationEvent) (ConversationEvent, err
 	}
 
 	res, err := tx.Exec(`
-		INSERT INTO conversation_events (thread_id, crew_id, seq, role, usage_id, payload_json, token_est)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`, ev.ThreadID, ev.CrewID, ev.Seq, ev.Role, ev.UsageID, ev.PayloadJSON, ev.TokenEst)
+		INSERT INTO conversation_events (
+			thread_id, crew_id, turn_id, seq, role, usage_id,
+			visibility, channel, tool_name, target_path, payload_json, token_est
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, ev.ThreadID, ev.CrewID, ev.TurnID, ev.Seq, ev.Role, ev.UsageID,
+		ev.Visibility, ev.Channel, ev.ToolName, ev.TargetPath, ev.PayloadJSON, ev.TokenEst)
 	if err != nil {
 		return ConversationEvent{}, err
 	}
@@ -298,39 +308,80 @@ func (e *Engine) ListThreadEventsForActor(threadID, crewID string, limit int) ([
 // ListThreadEventsPage returns backward cursor-paginated events for main (crewID == "")
 // or a specific crewID, ordered chronologically (seq ASC).
 func (e *Engine) ListThreadEventsPage(threadID, crewID string, req pagination.CursorRequest) (pagination.CursorPage[ConversationEvent], error) {
+	return e.ListThreadEventsPageWithFilter(threadID, crewID, "", req)
+}
+
+// ListThreadEventsPageWithFilter returns backward cursor-paginated events optionally filtered
+// by SQL visibility ("visible" | "process" | "internal"). Filtering by "visible" uses the
+// partial index idx_conv_events_ui_visible so Clean chat pages never fill up with tool spam.
+func (e *Engine) ListThreadEventsPageWithFilter(threadID, crewID, visibility string, req pagination.CursorRequest) (pagination.CursorPage[ConversationEvent], error) {
 	if e == nil || e.readDB == nil {
 		return pagination.CursorPage[ConversationEvent]{}, fmt.Errorf("engine is closed")
 	}
 	threadID = strings.TrimSpace(threadID)
 	crewID = strings.TrimSpace(crewID)
+	visibility = strings.ToLower(strings.TrimSpace(visibility))
+	if visibility == "all" {
+		visibility = ""
+	}
 	if threadID == "" {
 		threadID = e.SessionID
 	}
 	req = pagination.NormalizeCursorRequest(req, 80, 500)
 
 	var total int
-	if err := e.readDB.QueryRow(`
-		SELECT COUNT(*)
-		FROM conversation_events
-		WHERE thread_id = ? AND crew_id = ?
-	`, threadID, crewID).Scan(&total); err != nil {
+	var err error
+	if visibility != "" {
+		err = e.readDB.QueryRow(`
+			SELECT COUNT(*)
+			FROM conversation_events
+			WHERE thread_id = ? AND crew_id = ? AND visibility = ?
+		`, threadID, crewID, visibility).Scan(&total)
+	} else {
+		err = e.readDB.QueryRow(`
+			SELECT COUNT(*)
+			FROM conversation_events
+			WHERE thread_id = ? AND crew_id = ?
+		`, threadID, crewID).Scan(&total)
+	}
+	if err != nil {
 		return pagination.CursorPage[ConversationEvent]{}, err
 	}
 
 	var rows *sql.Rows
-	var err error
 	fetchLimit := req.Limit + 1
-	if req.BeforeSeq > 0 {
+	switch {
+	case visibility != "" && req.BeforeSeq > 0:
 		rows, err = e.readDB.Query(`
-			SELECT id, thread_id, crew_id, seq, role, usage_id, payload_json, token_est, COALESCE(created_at, '')
+			SELECT id, thread_id, crew_id, turn_id, seq, role, usage_id,
+			       visibility, channel, tool_name, target_path, payload_json, token_est, COALESCE(created_at, '')
+			FROM conversation_events
+			WHERE thread_id = ? AND crew_id = ? AND visibility = ? AND seq < ?
+			ORDER BY seq DESC, id DESC
+			LIMIT ?
+		`, threadID, crewID, visibility, req.BeforeSeq, fetchLimit)
+	case visibility != "":
+		rows, err = e.readDB.Query(`
+			SELECT id, thread_id, crew_id, turn_id, seq, role, usage_id,
+			       visibility, channel, tool_name, target_path, payload_json, token_est, COALESCE(created_at, '')
+			FROM conversation_events
+			WHERE thread_id = ? AND crew_id = ? AND visibility = ?
+			ORDER BY seq DESC, id DESC
+			LIMIT ?
+		`, threadID, crewID, visibility, fetchLimit)
+	case req.BeforeSeq > 0:
+		rows, err = e.readDB.Query(`
+			SELECT id, thread_id, crew_id, turn_id, seq, role, usage_id,
+			       visibility, channel, tool_name, target_path, payload_json, token_est, COALESCE(created_at, '')
 			FROM conversation_events
 			WHERE thread_id = ? AND crew_id = ? AND seq < ?
 			ORDER BY seq DESC, id DESC
 			LIMIT ?
 		`, threadID, crewID, req.BeforeSeq, fetchLimit)
-	} else {
+	default:
 		rows, err = e.readDB.Query(`
-			SELECT id, thread_id, crew_id, seq, role, usage_id, payload_json, token_est, COALESCE(created_at, '')
+			SELECT id, thread_id, crew_id, turn_id, seq, role, usage_id,
+			       visibility, channel, tool_name, target_path, payload_json, token_est, COALESCE(created_at, '')
 			FROM conversation_events
 			WHERE thread_id = ? AND crew_id = ?
 			ORDER BY seq DESC, id DESC
@@ -346,8 +397,9 @@ func (e *Engine) ListThreadEventsPage(threadID, crewID string, req pagination.Cu
 	for rows.Next() {
 		var ev ConversationEvent
 		if err := rows.Scan(
-			&ev.ID, &ev.ThreadID, &ev.CrewID, &ev.Seq, &ev.Role,
-			&ev.UsageID, &ev.PayloadJSON, &ev.TokenEst, &ev.CreatedAt,
+			&ev.ID, &ev.ThreadID, &ev.CrewID, &ev.TurnID, &ev.Seq, &ev.Role,
+			&ev.UsageID, &ev.Visibility, &ev.Channel, &ev.ToolName, &ev.TargetPath,
+			&ev.PayloadJSON, &ev.TokenEst, &ev.CreatedAt,
 		); err != nil {
 			return pagination.CursorPage[ConversationEvent]{}, err
 		}
@@ -374,6 +426,62 @@ func (e *Engine) ListThreadEventsPage(threadID, crewID string, req pagination.Cu
 	}, nil
 }
 
+// CountHiddenProcessEvents returns the number of non-visible (process/internal)
+// events for a thread/crew so UI Clean mode can render an exact hidden-step badge
+// without transferring process event payloads over the wire.
+func (e *Engine) CountHiddenProcessEvents(threadID, crewID string) (int, error) {
+	if e == nil || e.readDB == nil {
+		return 0, fmt.Errorf("engine is closed")
+	}
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		threadID = e.SessionID
+	}
+	var count int
+	err := e.readDB.QueryRow(`
+		SELECT COUNT(*)
+		FROM conversation_events
+		WHERE thread_id = ? AND crew_id = ? AND visibility != 'visible'
+	`, threadID, strings.TrimSpace(crewID)).Scan(&count)
+	return count, err
+}
+
+// ListTurnEvents returns all chronological events (visible + process) belonging to one turnID.
+func (e *Engine) ListTurnEvents(threadID, crewID, turnID string) ([]ConversationEvent, error) {
+	if e == nil || e.readDB == nil {
+		return nil, fmt.Errorf("engine is closed")
+	}
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		threadID = e.SessionID
+	}
+	rows, err := e.readDB.Query(`
+		SELECT id, thread_id, crew_id, turn_id, seq, role, usage_id,
+		       visibility, channel, tool_name, target_path, payload_json, token_est, COALESCE(created_at, '')
+		FROM conversation_events
+		WHERE thread_id = ? AND crew_id = ? AND turn_id = ?
+		ORDER BY seq ASC, id ASC
+	`, threadID, strings.TrimSpace(crewID), strings.TrimSpace(turnID))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []ConversationEvent
+	for rows.Next() {
+		var ev ConversationEvent
+		if err := rows.Scan(
+			&ev.ID, &ev.ThreadID, &ev.CrewID, &ev.TurnID, &ev.Seq, &ev.Role,
+			&ev.UsageID, &ev.Visibility, &ev.Channel, &ev.ToolName, &ev.TargetPath,
+			&ev.PayloadJSON, &ev.TokenEst, &ev.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
 func (e *Engine) queryThreadEvents(threadID, crewID string, filterCrew bool, limit int) ([]ConversationEvent, error) {
 	if e == nil || e.readDB == nil {
 		return nil, fmt.Errorf("engine is closed")
@@ -389,7 +497,8 @@ func (e *Engine) queryThreadEvents(threadID, crewID string, filterCrew bool, lim
 	var err error
 	if filterCrew {
 		rows, err = e.readDB.Query(`
-			SELECT id, thread_id, crew_id, seq, role, usage_id, payload_json, token_est, COALESCE(created_at, '')
+			SELECT id, thread_id, crew_id, turn_id, seq, role, usage_id,
+			       visibility, channel, tool_name, target_path, payload_json, token_est, COALESCE(created_at, '')
 			FROM conversation_events
 			WHERE thread_id = ? AND crew_id = ?
 			ORDER BY seq DESC, id DESC
@@ -397,7 +506,8 @@ func (e *Engine) queryThreadEvents(threadID, crewID string, filterCrew bool, lim
 		`, threadID, crewID, limit)
 	} else {
 		rows, err = e.readDB.Query(`
-			SELECT id, thread_id, crew_id, seq, role, usage_id, payload_json, token_est, COALESCE(created_at, '')
+			SELECT id, thread_id, crew_id, turn_id, seq, role, usage_id,
+			       visibility, channel, tool_name, target_path, payload_json, token_est, COALESCE(created_at, '')
 			FROM conversation_events
 			WHERE thread_id = ?
 			ORDER BY seq DESC, id DESC
@@ -413,8 +523,9 @@ func (e *Engine) queryThreadEvents(threadID, crewID string, filterCrew bool, lim
 	for rows.Next() {
 		var ev ConversationEvent
 		if err := rows.Scan(
-			&ev.ID, &ev.ThreadID, &ev.CrewID, &ev.Seq, &ev.Role,
-			&ev.UsageID, &ev.PayloadJSON, &ev.TokenEst, &ev.CreatedAt,
+			&ev.ID, &ev.ThreadID, &ev.CrewID, &ev.TurnID, &ev.Seq, &ev.Role,
+			&ev.UsageID, &ev.Visibility, &ev.Channel, &ev.ToolName, &ev.TargetPath,
+			&ev.PayloadJSON, &ev.TokenEst, &ev.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -469,7 +580,8 @@ func (e *Engine) ListThreadEventsForLoad(threadID, crewID string, fallbackLimit 
 		// No LIMIT here: the condensation checkpoint is the authoritative context base,
 		// so truncating the tail would silently drop the newest turns.
 		rows, err = db.Query(`
-			SELECT id, thread_id, crew_id, seq, role, usage_id, payload_json, token_est, COALESCE(created_at, '')
+			SELECT id, thread_id, crew_id, turn_id, seq, role, usage_id,
+			       visibility, channel, tool_name, target_path, payload_json, token_est, COALESCE(created_at, '')
 			FROM conversation_events
 			WHERE thread_id = ? AND crew_id = ? AND seq >= ?
 			ORDER BY seq ASC, id ASC
@@ -477,7 +589,8 @@ func (e *Engine) ListThreadEventsForLoad(threadID, crewID string, fallbackLimit 
 	} else {
 		reverseResult = true
 		rows, err = db.Query(`
-			SELECT id, thread_id, crew_id, seq, role, usage_id, payload_json, token_est, COALESCE(created_at, '')
+			SELECT id, thread_id, crew_id, turn_id, seq, role, usage_id,
+			       visibility, channel, tool_name, target_path, payload_json, token_est, COALESCE(created_at, '')
 			FROM conversation_events
 			WHERE thread_id = ? AND crew_id = ?
 			ORDER BY seq DESC, id DESC
@@ -493,8 +606,9 @@ func (e *Engine) ListThreadEventsForLoad(threadID, crewID string, fallbackLimit 
 	for rows.Next() {
 		var ev ConversationEvent
 		if err := rows.Scan(
-			&ev.ID, &ev.ThreadID, &ev.CrewID, &ev.Seq, &ev.Role,
-			&ev.UsageID, &ev.PayloadJSON, &ev.TokenEst, &ev.CreatedAt,
+			&ev.ID, &ev.ThreadID, &ev.CrewID, &ev.TurnID, &ev.Seq, &ev.Role,
+			&ev.UsageID, &ev.Visibility, &ev.Channel, &ev.ToolName, &ev.TargetPath,
+			&ev.PayloadJSON, &ev.TokenEst, &ev.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -561,6 +675,12 @@ func boundEventPayloadJSON(raw string) string {
 			"compressed": true,
 			"orig_bytes": origLen,
 		}
+		if vis, ok := m["visibility"]; ok {
+			compact["visibility"] = vis
+		}
+		if ch, ok := m["channel"]; ok {
+			compact["channel"] = ch
+		}
 		if id, ok := m["tool_call_id"]; ok {
 			compact["tool_call_id"] = id
 		}
@@ -586,8 +706,60 @@ func boundEventPayloadJSON(raw string) string {
 	if role, _ := m["role"].(string); role != "" {
 		fallbackObj["role"] = role
 	}
+	if vis, _ := m["visibility"].(string); vis != "" {
+		fallbackObj["visibility"] = vis
+	}
+	if ch, _ := m["channel"].(string); ch != "" {
+		fallbackObj["channel"] = ch
+	}
 	fallback, _ := json.Marshal(fallbackObj)
 	return string(fallback)
+}
+
+func resolveEventVisibilityAndChannel(role, vis, ch, payloadJSON string) (string, string) {
+	vis = strings.ToLower(strings.TrimSpace(vis))
+	ch = strings.ToLower(strings.TrimSpace(ch))
+	if vis != "" && ch != "" {
+		return vis, ch
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(payloadJSON), &m); err == nil && m != nil {
+		if vis == "" {
+			if v, _ := m["visibility"].(string); v == "visible" || v == "process" || v == "internal" {
+				vis = v
+			}
+		}
+		if ch == "" {
+			if c, _ := m["channel"].(string); c == "chat" || c == "background" {
+				ch = c
+			}
+		}
+		if vis == "" && role == "assistant" {
+			content, _ := m["content"].(string)
+			reasoning, _ := m["reasoning_content"].(string)
+			if strings.TrimSpace(content) != "" || strings.TrimSpace(reasoning) != "" {
+				vis = "visible"
+				if ch == "" {
+					ch = "chat"
+				}
+			}
+		}
+	}
+	if vis == "" {
+		if role == "user" {
+			vis = "visible"
+		} else {
+			vis = "process"
+		}
+	}
+	if ch == "" {
+		if vis == "visible" {
+			ch = "chat"
+		} else {
+			ch = "background"
+		}
+	}
+	return vis, ch
 }
 
 func truncateMiddleBytes(s string, side int, label string) string {

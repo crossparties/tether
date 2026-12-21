@@ -24,6 +24,8 @@
     {#each slashItems as opt, i (opt.cmd)}
       <button
         type="button"
+        role="option"
+        aria-selected={i === activeIndex}
         class="mention-row"
         class:active={i === activeIndex}
         onclick={() => onpickSlash?.(opt)}
@@ -38,6 +40,8 @@
     {#each fileItems as f, i (f.rel_path)}
       <button
         type="button"
+        role="option"
+        aria-selected={i === activeIndex}
         class="mention-row"
         class:active={i === activeIndex}
         onclick={() => onpickFile?.(f.rel_path)}

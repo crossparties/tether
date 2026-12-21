@@ -264,9 +264,14 @@ export interface ConversationEvent {
   id: number;
   thread_id: string;
   crew_id?: string;
+  turn_id?: string;
   seq: number;
   role: string;
   usage_id: string;
+  visibility?: 'visible' | 'process' | 'internal' | string;
+  channel?: 'chat' | 'background' | string;
+  tool_name?: string;
+  target_path?: string;
   payload_json: string;
   token_est: number;
   created_at: string;
@@ -311,6 +316,8 @@ export interface ChatTimelineItem {
   reasoning?: string;
   toolCalls?: ToolCallItem[];
   toolCallId?: string;
+  toolName?: string;
+  targetPath?: string;
   noticeKind?: string;
   pauseMeta?: PauseMeta;
   clarifications?: ClarificationQuestion[];
@@ -531,4 +538,122 @@ export interface DoctorReport {
   warnings: number;
   failed: number;
   text: string;
+}
+
+export interface ContextAnatomy {
+  sys: number;
+  repomap: number;
+  tools: number;
+  chat: number;
+  tool_out: number;
+  condense: number;
+}
+
+export interface TokenUsageRecord {
+  id?: number;
+  thread_id: string;
+  crew_id?: string;
+  turn_id: string;
+  step: number;
+  usage_id: string;
+  key_id?: string;
+  provider?: string;
+  model?: string;
+  prompt_tokens: number;
+  cached_tokens: number;
+  miss_tokens: number;
+  completion_tokens: number;
+  ttft_ms: number;
+  context_window: number;
+  anatomy_json?: string;
+  created_at?: string;
+}
+
+export interface ToolCostStat {
+  tool_name: string;
+  calls: number;
+  dedup_skips: number;
+  error_count: number;
+  output_bytes: number;
+  output_tokens_est: number;
+  saved_tokens_est: number;
+}
+
+export interface HotFileStat {
+  rel_path: string;
+  inspect_calls: number;
+  dedup_skips: number;
+  output_tokens_est: number;
+  saved_tokens_est: number;
+}
+
+export interface TurnRuntimeState {
+  thread_id: string;
+  crew_id?: string;
+  condense_epoch: number;
+  last_prompt_mode?: string;
+  last_todo_digest?: string;
+  pending_notices?: string[];
+  stuck_streak_sig?: string;
+  stuck_streak_count: number;
+  readonly_steps: number;
+  warm_cache_pings: number;
+  updated_at?: string;
+}
+
+export interface TelemetryDBStats {
+  telemetry_mode: string;
+  session_db_bytes: number;
+  session_wal_bytes: number;
+  telemetry_db_bytes: number;
+  telemetry_wal_bytes: number;
+  cache_db_bytes: number;
+  cache_wal_bytes: number;
+  conversation_events: number;
+  visible_events: number;
+  decisions_count: number;
+  patterns_count: number;
+  session_context_rows: number;
+  usage_ledger_rows: number;
+  step_trace_rows: number;
+  inspected_file_rows: number;
+  total_saved_tokens_est: number;
+}
+
+export interface TelemetrySummaryResponse {
+  thread_id: string;
+  context_window: number;
+  aggregates: UsageMetrics[];
+  waterfall: TokenUsageRecord[];
+  latest_anatomy: ContextAnatomy;
+  top_tools: ToolCostStat[];
+  hot_files: HotFileStat[];
+  runtime_state: TurnRuntimeState | null;
+  db_stats: TelemetryDBStats;
+  saved_tokens_est: number;
+}
+
+export interface RankedFileSummary {
+  rel_path: string;
+  lang: string;
+  size_bytes: number;
+  is_test: boolean;
+  is_entrypoint: boolean;
+  symbol_count: number;
+  in_degree: number;
+  rank_score: number;
+}
+
+export interface CacheIndexStats {
+  schema_version: number;
+  workspace_files: number;
+  repo_files: number;
+  repo_symbols: number;
+  repo_refs: number;
+  kb_files: number;
+  kb_chunks: number;
+  cache_db_bytes: number;
+  cache_wal_bytes: number;
+  rules_hash: string;
+  top_ranked_files: RankedFileSummary[];
 }

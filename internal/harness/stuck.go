@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/crossparties/tether/internal/safety"
 )
 
 // TurnActivity describes what the agent is concretely doing right now so CLI/TUI/Web UI
@@ -168,32 +170,61 @@ func detectOscillationCycle(history []string) (int, int) {
 	return 0, 0
 }
 
-// commandFamilySignature extracts a coarse normalized base command stem for piped shell commands
-// (everything before the first unquoted single `|`, ignoring `||`), so micro-verification loops like
-// `grep -rn "Fn" -A 14 repo.go | grep -c "token1"`, `... | grep -c "token2"` share one family key.
+// commandFamilySignature extracts a coarse normalized base command stem for piped
+// or `;`-chained read-only shell commands (everything before the first unquoted single
+// `|` or before a `;` whose left side is a read-only inspection query), so micro-verification
+// loops (`grep ... | grep -c t1` or `grep ...; echo "---"; grep ...`) share one family key.
 func commandFamilySignature(name, rawArgs string) string {
 	if name != "run_command" {
 		return ""
 	}
-	var p struct {
-		Command string `json:"command"`
-	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(rawArgs)), &p); err != nil {
-		return ""
-	}
-	cmd := strings.TrimSpace(p.Command)
+	cmd := extractShellCommand(rawArgs)
 	if cmd == "" {
 		return ""
 	}
-	pipeIdx := firstUnquotedSinglePipe(cmd)
-	if pipeIdx <= 0 {
-		return ""
+	splitIdx := firstUnquotedSinglePipe(cmd)
+	if splitIdx <= 0 {
+		semiIdx := firstUnquotedSemicolon(cmd)
+		if semiIdx <= 0 {
+			return ""
+		}
+		if ok, _ := safety.IsReadOnlyCommand(strings.TrimSpace(cmd[:semiIdx])); !ok {
+			return ""
+		}
+		splitIdx = semiIdx
 	}
-	stem := strings.Join(strings.Fields(strings.TrimSpace(cmd[:pipeIdx])), " ")
+	stem := strings.Join(strings.Fields(strings.TrimSpace(cmd[:splitIdx])), " ")
 	if stem == "" {
 		return ""
 	}
 	return "run_command:" + stem
+}
+
+func firstUnquotedSemicolon(s string) int {
+	inSingle, inDouble, escaped := false, false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' && !inSingle {
+			escaped = true
+			continue
+		}
+		if c == '\'' && !inDouble {
+			inSingle = !inSingle
+			continue
+		}
+		if c == '"' && !inSingle {
+			inDouble = !inDouble
+			continue
+		}
+		if !inSingle && !inDouble && c == ';' {
+			return i
+		}
+	}
+	return -1
 }
 
 func firstUnquotedSinglePipe(s string) int {
@@ -228,6 +259,152 @@ func firstUnquotedSinglePipe(s string) int {
 		}
 	}
 	return -1
+}
+
+func canonicalCallKey(name, rawArgs string) string {
+	trimmed := strings.TrimSpace(rawArgs)
+	var parsed any
+	if json.Unmarshal([]byte(trimmed), &parsed) == nil {
+		if norm, err := json.Marshal(parsed); err == nil {
+			trimmed = string(norm)
+		}
+	}
+	return name + "\x00" + trimmed
+}
+
+func extractShellCommand(rawArgs string) string {
+	var p struct {
+		Command string `json:"command"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(rawArgs)), &p); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(p.Command)
+}
+
+// isInspectionShellCommand reports whether a run_command payload is strictly a
+// read-only shell inspection command (including piped or `;`-chained inspections
+// without mutative redirections, subshells, or dangerous flags such as find -exec).
+// Reuses safety.IsReadOnlyCommand as the single canonical read-only shell analyzer.
+func isInspectionShellCommand(rawArgs string) bool {
+	cmd := extractShellCommand(rawArgs)
+	if cmd == "" {
+		return false
+	}
+	ok, _ := safety.IsReadOnlyCommand(cmd)
+	return ok
+}
+
+// detectVendorInspectionTarget returns a canonical dependency directory token
+// (e.g. "node_modules") when a read/grep/shell inspection command probes
+// third-party package internals rather than workspace source files.
+func detectVendorInspectionTarget(tc toolCall) string {
+	raw := inspectTargetPath(tc)
+	if raw == "" && tc.Function.Name == "run_command" {
+		raw = extractShellCommand(tc.Function.Arguments)
+	}
+	if raw == "" {
+		return ""
+	}
+	norm := strings.ToLower(strings.ReplaceAll(raw, "\\", "/"))
+	for _, marker := range []string{"node_modules", ".pnpm", "site-packages", ".venv"} {
+		if containsPathSegmentMarker(norm, marker) {
+			return marker
+		}
+	}
+	return ""
+}
+
+func containsPathSegmentMarker(s, marker string) bool {
+	start := 0
+	for {
+		idx := strings.Index(s[start:], marker)
+		if idx < 0 {
+			return false
+		}
+		abs := start + idx
+		leftOK := abs == 0 || strings.ContainsRune("/ \t\"'=:.", rune(s[abs-1]))
+		rightPos := abs + len(marker)
+		rightOK := rightPos >= len(s) || strings.ContainsRune("/ \t\"';|&", rune(s[rightPos]))
+		if leftOK && rightOK {
+			return true
+		}
+		start = abs + len(marker)
+	}
+}
+
+func isShellGrepCommand(rawArgs string) bool {
+	cmd := extractShellCommand(rawArgs)
+	if cmd == "" {
+		return false
+	}
+	for _, seg := range splitShellReadSegments(cmd) {
+		fields := strings.Fields(seg)
+		if len(fields) == 0 {
+			continue
+		}
+		switch fields[0] {
+		case "grep", "egrep", "fgrep", "rg", "find":
+			return true
+		}
+	}
+	return false
+}
+
+func splitShellReadSegments(cmd string) []string {
+	var out []string
+	var cur strings.Builder
+	inSingle, inDouble, escaped := false, false, false
+	flush := func() {
+		if s := strings.TrimSpace(cur.String()); s != "" {
+			out = append(out, s)
+		}
+		cur.Reset()
+	}
+	for i := 0; i < len(cmd); i++ {
+		c := cmd[i]
+		if escaped {
+			cur.WriteByte(c)
+			escaped = false
+			continue
+		}
+		if c == '\\' && !inSingle {
+			cur.WriteByte(c)
+			escaped = true
+			continue
+		}
+		if c == '\'' && !inDouble {
+			inSingle = !inSingle
+			cur.WriteByte(c)
+			continue
+		}
+		if c == '"' && !inSingle {
+			inDouble = !inDouble
+			cur.WriteByte(c)
+			continue
+		}
+		if !inSingle && !inDouble {
+			if c == ';' || c == '\n' {
+				flush()
+				continue
+			}
+			if c == '|' {
+				flush()
+				if i+1 < len(cmd) && cmd[i+1] == '|' {
+					i++
+				}
+				continue
+			}
+			if c == '&' && i+1 < len(cmd) && cmd[i+1] == '&' {
+				flush()
+				i++
+				continue
+			}
+		}
+		cur.WriteByte(c)
+	}
+	flush()
+	return out
 }
 
 // FormatToolActivity returns a concise, secret-redacted human description of a tool call
@@ -277,6 +454,16 @@ func FormatToolActivity(name string, args map[string]any) string {
 			return fmt.Sprintf("Searching docs %q", q)
 		}
 		return "Searching knowledge base"
+	case "code_lookup":
+		if q := strArg("query"); q != "" {
+			return fmt.Sprintf("Looking up symbol %q", q)
+		}
+		return "Looking up code symbols"
+	case "file_outline":
+		if p := strArg("path"); p != "" {
+			return "Outlining " + p
+		}
+		return "Outlining file"
 	case "todo_manage":
 		if act := strArg("action"); act != "" {
 			return "Updating todos (" + act + ")"
@@ -306,7 +493,15 @@ func FormatToolActivity(name string, args map[string]any) string {
 		return "Closing Crew session"
 	default:
 		if strings.HasPrefix(name, "mcp_") {
-			return "Calling " + name
+			rest := strings.TrimPrefix(name, "mcp_")
+			label := rest
+			if srv, tool, ok := strings.Cut(rest, "__"); ok && srv != "" && tool != "" {
+				label = srv + ": " + tool
+			}
+			if target := strArg("name_path_pattern", "name_path", "relative_path", "path", "substring_pattern", "pattern", "query", "project"); target != "" {
+				return fmt.Sprintf("%s (%s)", label, target)
+			}
+			return label
 		}
 		return "Running " + name
 	}
@@ -314,6 +509,25 @@ func FormatToolActivity(name string, args map[string]any) string {
 
 func (r *Runner) emitActivity(phase, detail, tool string) {
 	r.emitActivityWithMeta(phase, detail, tool, dispatchActivityMeta{})
+}
+
+// emitActivityMeta updates transport/model/token metadata without overwriting
+// the active phase or concrete action detail owned by the turn/tool loop.
+func (r *Runner) emitActivityMeta(meta dispatchActivityMeta) {
+	if r == nil {
+		return
+	}
+	r.mu.RLock()
+	phase := r.activityPhase
+	detail := r.activityDetail
+	r.mu.RUnlock()
+	if phase == "" {
+		phase = "calling_llm"
+	}
+	if strings.TrimSpace(detail) == "" {
+		detail = "Analyzing…"
+	}
+	r.emitActivityWithMeta(phase, detail, "", meta)
 }
 
 func (r *Runner) emitActivityWithMeta(phase, detail, tool string, meta dispatchActivityMeta) {
@@ -436,5 +650,7 @@ func (r *Runner) buildStuckPause(
 	}
 
 	r.emitNotice("stuck_detection", se.Error(), out, onDelta)
+	r.persistPausedEvent(se)
+	r.persistRuntimeState(0)
 	return se
 }

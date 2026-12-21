@@ -1133,6 +1133,36 @@ func (m Model) submitInput() Model {
 		return m
 	}
 
+	// Handle /usage
+	if raw == "/usage" {
+		summary := "No telemetry recorded yet."
+		if m.Bridge != nil && m.Bridge.UsageSummary != nil {
+			summary = m.Bridge.UsageSummary()
+		} else if m.Bridge != nil && m.Bridge.TokensSummary != nil {
+			summary = m.Bridge.TokensSummary()
+		}
+		m.Stream = append(m.Stream, StreamEntry{
+			Kind:  StreamSystemNotice,
+			Title: "Process & Token Observatory (/usage)",
+			Body:  strings.Split(summary, "\n"),
+		})
+		return m
+	}
+
+	// Handle /inspect [db]
+	if raw == "/inspect" || raw == "/inspect db" || strings.HasPrefix(raw, "/inspect ") {
+		summary := "Database observatory unavailable."
+		if m.Bridge != nil && m.Bridge.InspectDB != nil {
+			summary = m.Bridge.InspectDB()
+		}
+		m.Stream = append(m.Stream, StreamEntry{
+			Kind:  StreamSystemNotice,
+			Title: "SQLite Observatory (/inspect db)",
+			Body:  strings.Split(summary, "\n"),
+		})
+		return m
+	}
+
 	// Handle /compact asynchronously so UI input/frames never freeze during summarization.
 	if raw == "/compact" {
 		if m.Bridge == nil || m.Bridge.Compact == nil {

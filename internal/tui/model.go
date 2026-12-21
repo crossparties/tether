@@ -120,6 +120,9 @@ type AgentBridge struct {
 	Undo           func(turn string) string
 	StatusSummary  func() string
 	TokensSummary  func() string
+	UsageSummary   func() string
+	InspectDB      func() string
+	TelemetryBadge func() string
 	Compact        func(ctx context.Context) (string, error)
 	ExecuteCommand func(ctx context.Context, cmdStr string) (string, error)
 	RunPrompt      func(ctx context.Context, prompt string, logOut io.Writer) (string, error)
@@ -221,6 +224,8 @@ func DefaultSlashCommands() []SlashCommandSpec {
 		{Command: "/code", Description: "Unlock codebase mutations (CODE mode)", NeedsArg: false},
 		{Command: "/status", Description: "Show workspace, session, KB, and worker metrics", NeedsArg: false},
 		{Command: "/tokens", Description: "Show per-usage_id context pressure and cache hit ratios", NeedsArg: false},
+		{Command: "/usage", Description: "Show token anatomy, read-dedup savings, top tools & hot files", NeedsArg: false},
+		{Command: "/inspect db", Description: "Inspect session.db, telemetry.db & cache.db v2 stats", NeedsArg: false},
 		{Command: "/compact", Description: "Condense older conversation history into a 5-slot episodic summary", NeedsArg: false},
 		{Command: "/undo", Description: "Restore file snapshots from the last turn", NeedsArg: false},
 		{Command: "/clear", Description: "Clear the conversation viewport buffer", NeedsArg: false},

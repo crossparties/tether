@@ -254,4 +254,26 @@ func TestWebUIPaginationEndpointsContract(t *testing.T) {
 	if skMeta.Total != 4 || !skMeta.HasMore {
 		t.Fatalf("skills meta = %+v", skMeta)
 	}
+
+	// 12. Visibility=visible filter excludes process tool spam and turn_id returns per-turn slice
+	if _, err := eng.AppendThreadEvent(core.ConversationEvent{
+		ThreadID:    th.ID,
+		TurnID:      "turn-vis-check",
+		Role:        "tool",
+		Visibility:  "process",
+		Channel:     "background",
+		ToolName:    "read_file",
+		PayloadJSON: `{"role":"tool","tool_call_id":"t1","content":"noisy output"}`,
+	}); err != nil {
+		t.Fatalf("AppendThreadEvent tool: %v", err)
+	}
+	visRes := getJSON("/api/v1/threads/" + th.ID + "/events?visibility=visible&limit=20")
+	visMeta := decodePage(visRes["page"])
+	if visMeta.Total != 7 {
+		t.Fatalf("visibility=visible total = %d, want 7 (excluding tool process row)", visMeta.Total)
+	}
+	turnRes := getJSON("/api/v1/threads/" + th.ID + "/events?turn_id=turn-vis-check")
+	if evs, ok := turnRes["events"].([]any); !ok || len(evs) != 1 {
+		t.Fatalf("turn_id filter returned %v, want 1 event", turnRes["events"])
+	}
 }

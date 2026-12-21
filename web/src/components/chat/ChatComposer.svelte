@@ -312,21 +312,25 @@
       <div class="comp-actions">
         <div class="status-area muted">
           {#if app.turnActive}
-            <span class="live-status" class:stalled={Boolean(app.stallWarning)} title={app.turnActivity?.prompt_preview || app.activePrompt || undefined}>
+            <span
+              class="live-status"
+              class:stalled={Boolean(app.stallWarning)}
+              title={app.activePrompt ? `Running: “${app.activePrompt}” (sending queues follow-up)` : 'Sending queues follow-up'}
+            >
+              <span class="live-dot" class:warn={Boolean(app.stallWarning)} aria-hidden="true"></span>
               {#if app.activePrompt}
-                <strong class="live-prompt">Running: “{app.activePrompt.length > 56 ? app.activePrompt.slice(0, 55) + '…' : app.activePrompt}”</strong>
-              {/if}
-              {#if app.turnActivity?.step}
-                <span class="pill pill-muted mono live-meta">
-                  Step {app.turnActivity.step}{#if activeModelLabel} · {activeModelLabel}{/if}{#if app.turnActivity.est_tokens} · {formatTokensShort(app.turnActivity.est_tokens)}{/if}
-                </span>
+                <strong class="live-prompt">{app.activePrompt.length > 44 ? app.activePrompt.slice(0, 43) + '…' : app.activePrompt}</strong>
               {/if}
               {#if app.stallWarning}
-                <span class="live-warn"> · {app.stallWarning}</span>
-              {:else if app.turnActivity?.detail}
-                <span class="live-act"> · {app.turnActivity.detail}</span>
+                <span class="live-warn">{app.stallWarning}</span>
+              {:else}
+                <span class="live-act">{app.turnActivity?.detail || 'Working…'}</span>
               {/if}
-              <span class="live-hint"> — sending queues follow-up</span>
+              {#if app.turnActivity?.step || activeModelLabel}
+                <span class="pill pill-muted mono live-meta">
+                  {#if app.turnActivity?.step}Step {app.turnActivity.step}{/if}{#if app.turnActivity?.step && activeModelLabel} · {/if}{#if activeModelLabel}{activeModelLabel}{/if}{#if app.turnActivity?.est_tokens} · {formatTokensShort(app.turnActivity.est_tokens)}{/if}
+                </span>
+              {/if}
             </span>
           {:else if app.compacting}
             <span class="live-status">
@@ -611,8 +615,29 @@
   }
 
   .live-status {
-    display: inline;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
     color: var(--text-subtle);
+  }
+
+  .live-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex-shrink: 0;
+    animation: live-pulse 1.4s ease-in-out infinite;
+  }
+
+  .live-dot.warn {
+    background: var(--guarded);
+  }
+
+  @keyframes live-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.35; }
   }
 
   .live-prompt {
@@ -621,15 +646,12 @@
   }
 
   .live-act {
-    color: var(--accent);
+    color: var(--text);
+    font-weight: 500;
   }
 
   .live-warn {
     color: var(--guarded);
     font-weight: 600;
-  }
-
-  .live-hint {
-    color: var(--text-muted);
   }
 </style>

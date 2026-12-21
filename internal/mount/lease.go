@@ -116,57 +116,106 @@ func (e *Engine) AcquireLeaseLock(crewID string, paths []string, ttl time.Durati
 	}
 	defer tx.Rollback()
 
-	rows, err := tx.Query(`
-		SELECT id, lease_files_json, lease_expires_at
-		FROM crew_sessions
-		WHERE status = 'active' AND id <> ? AND lease_expires_at IS NOT NULL AND lease_files_json <> '[]'
-	`, crewID)
-	if err != nil {
-		return err
-	}
+	hasCrewLeases := hasTableInTx(tx, "crew_leases")
+	nowStr := now.Format(time.RFC3339Nano)
+	expStr := expiresAt.Format(time.RFC3339Nano)
 
-	type activeRow struct {
-		id  string
-		raw string
-		exp string
-	}
-	var others []activeRow
-	for rows.Next() {
-		var r activeRow
-		var exp sql.NullString
-		if err := rows.Scan(&r.id, &r.raw, &exp); err != nil {
+	if hasCrewLeases {
+		// Remove expired leases and any stale rows previously held by crewID so re-acquiring is atomic.
+		_, _ = tx.Exec(`DELETE FROM crew_leases WHERE expires_at IS NOT NULL AND expires_at <= ?`, nowStr)
+		_, _ = tx.Exec(`DELETE FROM crew_leases WHERE crew_id = ?`, crewID)
+
+		rows, err := tx.Query(`SELECT rel_path, crew_id, expires_at FROM crew_leases WHERE crew_id <> ?`, crewID)
+		if err != nil {
+			return err
+		}
+		type leasedPathRow struct {
+			relPath string
+			cid     string
+			exp     sql.NullString
+		}
+		var active []leasedPathRow
+		for rows.Next() {
+			var r leasedPathRow
+			if sErr := rows.Scan(&r.relPath, &r.cid, &r.exp); sErr != nil {
+				_ = rows.Close()
+				return sErr
+			}
+			active = append(active, r)
+		}
+		if err := rows.Err(); err != nil {
 			_ = rows.Close()
 			return err
 		}
-		if exp.Valid {
-			r.exp = exp.String
-			others = append(others, r)
-		}
-	}
-	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return err
-	}
-	_ = rows.Close()
 
-	for _, o := range others {
-		expTime, perr := parseLeaseTime(o.exp)
-		if perr != nil || !expTime.After(now) {
-			continue
+		for _, r := range active {
+			expTime := expiresAt
+			if r.exp.Valid && r.exp.String != "" {
+				if parsed, perr := parseLeaseTime(r.exp.String); perr == nil {
+					if !parsed.After(now) {
+						continue
+					}
+					expTime = parsed
+				}
+			}
+			for _, p := range normPaths {
+				if leaseMatchesAny(p, []string{r.relPath}) {
+					return fmt.Errorf("%w: %q is leased by crew %q until %s", ErrLeaseConflict, p, r.cid, expTime.Format(time.RFC3339))
+				}
+			}
 		}
-		var otherFiles []string
-		if err := json.Unmarshal([]byte(o.raw), &otherFiles); err != nil {
-			continue
+	} else {
+		rows, err := tx.Query(`
+			SELECT id, lease_files_json, lease_expires_at
+			FROM crew_sessions
+			WHERE status = 'active' AND id <> ? AND lease_expires_at IS NOT NULL AND lease_files_json <> '[]'
+		`, crewID)
+		if err != nil {
+			return err
 		}
-		for _, p := range normPaths {
-			if leaseMatchesAny(p, otherFiles) {
-				return fmt.Errorf("%w: %q is leased by crew %q until %s", ErrLeaseConflict, p, o.id, expTime.Format(time.RFC3339))
+		type activeRow struct {
+			id  string
+			raw string
+			exp string
+		}
+		var others []activeRow
+		for rows.Next() {
+			var r activeRow
+			var exp sql.NullString
+			if err := rows.Scan(&r.id, &r.raw, &exp); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if exp.Valid {
+				r.exp = exp.String
+				others = append(others, r)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+
+		for _, o := range others {
+			expTime, perr := parseLeaseTime(o.exp)
+			if perr != nil || !expTime.After(now) {
+				continue
+			}
+			var otherFiles []string
+			if err := json.Unmarshal([]byte(o.raw), &otherFiles); err != nil {
+				continue
+			}
+			for _, p := range normPaths {
+				if leaseMatchesAny(p, otherFiles) {
+					return fmt.Errorf("%w: %q is leased by crew %q until %s", ErrLeaseConflict, p, o.id, expTime.Format(time.RFC3339))
+				}
 			}
 		}
 	}
 
 	rawJSON, _ := json.Marshal(normPaths)
-	expStr := expiresAt.Format(time.RFC3339Nano)
 	res, err := tx.Exec(`
 		UPDATE crew_sessions
 		SET lease_files_json = ?, lease_expires_at = ?, status = 'active'
@@ -181,6 +230,16 @@ func (e *Engine) AcquireLeaseLock(crewID string, paths []string, ttl time.Durati
 			VALUES (?, '', ?, 'active', ?, ?)
 		`, crewID, crewID, string(rawJSON), expStr); err != nil {
 			return err
+		}
+	}
+	if hasCrewLeases {
+		for _, p := range normPaths {
+			if _, err := tx.Exec(`
+				INSERT INTO crew_leases (rel_path, crew_id, parent_thread_id, expires_at)
+				VALUES (?, ?, '', ?)
+			`, p, crewID, expStr); err != nil {
+				return fmt.Errorf("%w: %q (%v)", ErrLeaseConflict, p, err)
+			}
 		}
 	}
 	return tx.Commit()
@@ -212,17 +271,19 @@ func (e *Engine) HeartbeatLease(crewID string, ttl time.Duration) error {
 		return fmt.Errorf("no active lease for crew %q", crewID)
 	}
 
+	expStr := newExp.Format(time.RFC3339Nano)
 	res, err := writeDB.Exec(`
 		UPDATE crew_sessions
 		SET lease_expires_at = ?
 		WHERE id = ? AND status = 'active'
-	`, newExp.Format(time.RFC3339Nano), crewID)
+	`, expStr, crewID)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("no active crew session %q", crewID)
 	}
+	_, _ = writeDB.Exec(`UPDATE crew_leases SET expires_at = ? WHERE crew_id = ?`, expStr, crewID)
 	return nil
 }
 
@@ -249,6 +310,7 @@ func (e *Engine) ReleaseLeaseLock(crewID string) error {
 		SET lease_files_json = '[]', lease_expires_at = NULL
 		WHERE id = ?
 	`, crewID)
+	_, _ = writeDB.Exec(`DELETE FROM crew_leases WHERE crew_id = ?`, crewID)
 	return err
 }
 
@@ -306,6 +368,55 @@ func (e *Engine) listLeasesLocked(now time.Time) ([]LeaseInfo, error) {
 					ExpiresAt: entry.expiresAt,
 				})
 			}
+		}
+		return out, nil
+	}
+
+	if hasTableInDB(db, "crew_leases") {
+		rows, err := db.Query(`
+			SELECT l.crew_id, l.rel_path, l.expires_at
+			FROM crew_leases l
+			JOIN crew_sessions s ON s.id = l.crew_id
+			WHERE s.status = 'active'
+			ORDER BY l.crew_id ASC, l.rel_path ASC
+		`)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+
+		byCrew := make(map[string]*LeaseInfo)
+		var order []string
+		for rows.Next() {
+			var cid, rel string
+			var exp sql.NullString
+			if err := rows.Scan(&cid, &rel, &exp); err != nil {
+				return nil, err
+			}
+			if !exp.Valid {
+				continue
+			}
+			expTime, perr := parseLeaseTime(exp.String)
+			if perr != nil || !expTime.After(now) {
+				continue
+			}
+			info, ok := byCrew[cid]
+			if !ok {
+				info = &LeaseInfo{CrewID: cid, ExpiresAt: expTime}
+				byCrew[cid] = info
+				order = append(order, cid)
+			}
+			if expTime.After(info.ExpiresAt) {
+				info.ExpiresAt = expTime
+			}
+			info.Files = append(info.Files, rel)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		out := make([]LeaseInfo, 0, len(order))
+		for _, cid := range order {
+			out = append(out, *byCrew[cid])
 		}
 		return out, nil
 	}
@@ -397,4 +508,14 @@ func parseLeaseTime(s string) (time.Time, error) {
 		}
 	}
 	return time.Time{}, fmt.Errorf("invalid lease timestamp %q", s)
+}
+
+func hasTableInTx(tx *sql.Tx, name string) bool {
+	var found string
+	return tx.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name = ?`, name).Scan(&found) == nil && found == name
+}
+
+func hasTableInDB(db *sql.DB, name string) bool {
+	var found string
+	return db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name = ?`, name).Scan(&found) == nil && found == name
 }

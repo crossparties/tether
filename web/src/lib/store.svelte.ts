@@ -23,6 +23,7 @@ import type {
   AccessMode,
   AppView,
   AuthSession,
+  CacheIndexStats,
   ChatTimelineItem,
   ConversationEvent,
   ConversationThread,
@@ -38,6 +39,7 @@ import type {
   SettingsResponse,
   SettingsTab,
   SetupStatusResponse,
+  TelemetrySummaryResponse,
   ThemeMode,
   TodoItem,
   TokensResponse,
@@ -83,11 +85,15 @@ function parseEventToTimeline(ev: ConversationEvent): ChatTimelineItem | null {
   const reasoning = typeof payload.reasoning_content === 'string' ? payload.reasoning_content : '';
   const toolCalls = Array.isArray(payload.tool_calls) ? (payload.tool_calls as ChatTimelineItem['toolCalls']) : undefined;
   const toolCallId = typeof payload.tool_call_id === 'string' ? payload.tool_call_id : undefined;
+  const toolName = ev.tool_name || (typeof payload.tool_name === 'string' ? payload.tool_name : undefined);
+  const targetPath = ev.target_path || (typeof payload.target_path === 'string' ? payload.target_path : undefined);
+  const rawVis = ev.visibility ?? payload.visibility;
   const visibility =
-    payload.visibility === 'visible' || payload.visibility === 'process' || payload.visibility === 'internal'
-      ? payload.visibility
+    rawVis === 'visible' || rawVis === 'process' || rawVis === 'internal'
+      ? rawVis
       : undefined;
-  const channel = payload.channel === 'chat' || payload.channel === 'background' ? payload.channel : undefined;
+  const rawCh = ev.channel ?? payload.channel;
+  const channel = rawCh === 'chat' || rawCh === 'background' ? rawCh : undefined;
   const provider = typeof payload.provider === 'string' ? payload.provider : undefined;
   const model = typeof payload.model === 'string' ? payload.model : undefined;
 
@@ -114,6 +120,32 @@ function parseEventToTimeline(ev: ConversationEvent): ChatTimelineItem | null {
       channel: channel ?? 'background',
       content,
       toolCallId,
+      toolName,
+      targetPath,
+      createdAt: ev.created_at,
+    };
+  }
+  if (ev.role === 'paused') {
+    const pm =
+      payload.pause_meta && typeof payload.pause_meta === 'object'
+        ? (payload.pause_meta as Record<string, unknown>)
+        : {};
+    return {
+      id: `ev-${ev.id}`,
+      seq: ev.seq,
+      kind: 'paused',
+      visibility: visibility ?? 'visible',
+      channel: channel ?? 'chat',
+      content,
+      pauseMeta: {
+        reason: typeof pm.reason === 'string' ? pm.reason : 'stuck_detection',
+        kind: typeof pm.kind === 'string' ? pm.kind : undefined,
+        tool: typeof pm.tool === 'string' ? pm.tool : toolName,
+        args_brief: typeof pm.args_brief === 'string' ? pm.args_brief : undefined,
+        repeat: typeof pm.repeat === 'number' ? pm.repeat : undefined,
+        hint: typeof pm.hint === 'string' ? pm.hint : undefined,
+        resumable: typeof pm.resumable === 'boolean' ? pm.resumable : true,
+      },
       createdAt: ev.created_at,
     };
   }
@@ -155,6 +187,11 @@ class TetherStore {
   usagePopoverOpen = $state(false);
   modelPopoverOpen = $state(false);
   approvalHubFilter = $state<'all' | string>('all'); // 'all' | 'main' | crew_id
+  telemetry = $state<TelemetrySummaryResponse | null>(null);
+  cacheStatus = $state<CacheIndexStats | null>(null);
+  telemetryLoading = $state(false);
+  pruningTelemetry = $state(false);
+  reindexingCache = $state(false);
 
   sseConnected = $state(false);
   toast = $state<{ id: number; kind: 'info' | 'success' | 'warn' | 'error'; text: string } | null>(null);
@@ -172,6 +209,7 @@ class TetherStore {
   threadsLoadingMore = $state(false);
   activeThreadId = $state('');
   timeline = $state<ChatTimelineItem[]>([]);
+  hiddenProcessCount = $state(0);
   timelinePage = $state<CursorPageMeta>(emptyCursorMeta(80));
   timelineLoadingOlder = $state(false);
   turnActive = $state(false);
@@ -253,9 +291,13 @@ class TetherStore {
   }
 
   setProcessDisplayMode(next: ProcessDisplayMode) {
+    const prev = this.processDisplayMode;
     this.processDisplayMode = next;
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem('tether_process_mode', next);
+    }
+    if ((prev === 'clean') !== (next === 'clean') && this.activeThreadId && !this.turnActive) {
+      void this.loadThreadEvents(this.activeThreadId, false);
     }
   }
 
@@ -512,6 +554,78 @@ class TetherStore {
   async refreshTokens() {
     const res = await apiFetch<TokensResponse>('/api/v1/tokens').catch(() => null);
     if (res) this.ingestTokens(res);
+    if ((this.drawerOpen && this.workbenchTab === 'usage') || this.usagePopoverOpen) {
+      void this.refreshTelemetry();
+    }
+  }
+
+  async refreshTelemetry(includeCache = true) {
+    if (this.telemetryLoading) return;
+    this.telemetryLoading = true;
+    try {
+      const qs = this.activeThreadId ? `?thread_id=${encodeURIComponent(this.activeThreadId)}` : '';
+      const [tele, cache] = await Promise.all([
+        apiFetch<TelemetrySummaryResponse>(`/api/v1/telemetry/summary${qs}`).catch(() => null),
+        includeCache ? apiFetch<CacheIndexStats>('/api/v1/cache/status').catch(() => null) : Promise.resolve(this.cacheStatus),
+      ]);
+      if (tele) {
+        this.telemetry = tele;
+        // Hydrate persistent Prompt Cache Waterfall from telemetry.db so data survives reloads.
+        const persistedRows = (tele.waterfall ?? []).filter((r) => r.usage_id === 'main' || r.usage_id === '');
+        if (persistedRows.length > 0) {
+          this.waterfall = persistedRows.slice(-24).map((r, idx) => ({
+            turnLabel: r.step > 0 ? `S${r.step}` : `#${idx + 1}`,
+            calls: r.id ?? idx + 1,
+            cached: r.cached_tokens,
+            miss: r.miss_tokens,
+            completion: r.completion_tokens,
+            ttftMs: r.ttft_ms,
+            timestamp: r.created_at ?? '',
+          }));
+        }
+      }
+      if (cache) {
+        this.cacheStatus = cache;
+      }
+    } finally {
+      this.telemetryLoading = false;
+    }
+  }
+
+  async pruneTelemetryNow() {
+    if (this.pruningTelemetry) return;
+    this.pruningTelemetry = true;
+    try {
+      const res = await apiFetch<{ deleted: number }>('/api/v1/telemetry/prune', {
+        method: 'POST',
+        body: JSON.stringify({ max_age_days: 14, max_rows_per_thread: 10000 }),
+      });
+      await this.refreshTelemetry(false);
+      this.notify(`Pruned ${res.deleted} old telemetry row(s)`, 'success');
+    } catch (err) {
+      this.notify(err instanceof Error ? err.message : 'Telemetry prune failed', 'error');
+    } finally {
+      this.pruningTelemetry = false;
+    }
+  }
+
+  async reindexCacheNow() {
+    if (this.reindexingCache) return;
+    this.reindexingCache = true;
+    try {
+      const res = await apiFetch<{ kb_indexed: number; cache_stats?: CacheIndexStats }>('/api/v1/cache/reindex', {
+        method: 'POST',
+      });
+      if (res.cache_stats) {
+        this.cacheStatus = res.cache_stats;
+      }
+      await this.refreshTelemetry(true);
+      this.notify(`Reindexed RepoMap & ${res.kb_indexed} KB doc(s)`, 'success');
+    } catch (err) {
+      this.notify(err instanceof Error ? err.message : 'Cache reindex failed', 'error');
+    } finally {
+      this.reindexingCache = false;
+    }
   }
 
   async refreshCrews() {
@@ -734,12 +848,21 @@ class TetherStore {
 
   async loadThreadEvents(threadID: string, preserveLocal = false) {
     if (!threadID) return;
-    const res = await apiFetch<{ thread: ConversationThread; events: ConversationEvent[]; page?: CursorPageMeta }>(
-      `/api/v1/threads/${encodeURIComponent(threadID)}/events${buildCursorQuery({ limit: 80 })}`
+    const vis = this.processDisplayMode === 'clean' ? 'visible' : undefined;
+    const res = await apiFetch<{
+      thread: ConversationThread;
+      events: ConversationEvent[];
+      page?: CursorPageMeta;
+      hidden_process_count?: number;
+    }>(
+      `/api/v1/threads/${encodeURIComponent(threadID)}/events${buildCursorQuery({ limit: 80, extra: { visibility: vis } })}`
     ).catch(() => null);
     if (!res) return;
     // Ignore stale response if the user switched threads or a new turn started dispatching.
     if (threadID !== this.activeThreadId || (this.turnActive && !this.finishingTurn)) return;
+    if (typeof res.hidden_process_count === 'number') {
+      this.hiddenProcessCount = res.hidden_process_count;
+    }
     const items: ChatTimelineItem[] = [];
     for (const ev of res.events ?? []) {
       const parsed = parseEventToTimeline(ev);
@@ -785,8 +908,20 @@ class TetherStore {
     }
 
     const persistedIds = new Set(mergedPersisted.map((m) => m.id));
+    let lastUserIdx = -1;
+    for (let i = mergedPersisted.length - 1; i >= 0; i--) {
+      if (mergedPersisted[i].kind === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    const hasPersistedPausedInLatestTurn = mergedPersisted
+      .slice(lastUserIdx + 1)
+      .some((m) => m.kind === 'paused');
     const localOnly = this.timeline.filter(
-      (m) => !persistedIds.has(m.id) && (m.kind === 'notice' || m.kind === 'error' || m.kind === 'paused')
+      (m) =>
+        !persistedIds.has(m.id) &&
+        (m.kind === 'notice' || m.kind === 'error' || (m.kind === 'paused' && !hasPersistedPausedInLatestTurn))
     );
     this.timeline = localOnly.length > 0 ? [...mergedPersisted, ...localOnly] : mergedPersisted;
     this.timelinePage = mergedPage;
@@ -799,8 +934,9 @@ class TetherStore {
     const threadID = this.activeThreadId;
     this.timelineLoadingOlder = true;
     try {
+      const vis = this.processDisplayMode === 'clean' ? 'visible' : undefined;
       const res = await apiFetch<{ thread: ConversationThread; events: ConversationEvent[]; page?: CursorPageMeta }>(
-        `/api/v1/threads/${encodeURIComponent(threadID)}/events${buildCursorQuery({ limit: 80, beforeSeq })}`
+        `/api/v1/threads/${encodeURIComponent(threadID)}/events${buildCursorQuery({ limit: 80, beforeSeq, extra: { visibility: vis } })}`
       ).catch(() => null);
       if (!res || threadID !== this.activeThreadId) return;
       const older: ChatTimelineItem[] = [];
@@ -992,6 +1128,13 @@ class TetherStore {
       this.workbenchTab = 'diffs';
       return;
     }
+    if (lower === '/usage' || lower === '/tokens' || lower === '/inspect db' || lower === '/inspect') {
+      this.activeView = 'chat';
+      this.drawerOpen = true;
+      this.workbenchTab = 'usage';
+      void this.refreshTelemetry(true);
+      return;
+    }
     if (lower === '/settings') {
       this.openSettings('models');
       return;
@@ -1133,7 +1276,7 @@ class TetherStore {
     const nowMs = Date.now();
     this.turnActivity = {
       phase: 'calling_llm',
-      detail: `Waiting for ${this.project?.model || 'model'}…`,
+      detail: 'Analyzing request…',
       started_at: nowMs,
       last_activity_at: nowMs,
     };
@@ -1692,7 +1835,7 @@ class TetherStore {
               tool: d?.tool,
               args_brief: d?.args_brief,
               repeat: d?.repeat,
-              hint: d?.hint || "Klik 'Lanjutkan' untuk melanjutkan atau beri arahan baru.",
+              hint: d?.hint || "Click 'Continue' to resume with a different strategy or send new guidance.",
               resumable: d?.resumable ?? true,
             },
           },

@@ -81,6 +81,13 @@ export function groupTimelineEntries(
       while (j < list.length) {
         const entry = list[j];
         if (entry.kind === 'tool') {
+          if (entry.toolName) {
+            if (entry.toolCallId) toolNameByCallId[entry.toolCallId] = entry.toolName;
+            if (!seenNames.has(entry.toolName)) {
+              seenNames.add(entry.toolName);
+              toolNames.push(entry.toolName);
+            }
+          }
           group.push(entry);
           j++;
           continue;

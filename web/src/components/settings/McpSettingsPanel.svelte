@@ -249,6 +249,29 @@
     }
   }
 
+  async function resyncSession(showToast = false) {
+    try {
+      const rep = await apiFetch<{ active_tools?: string[]; changed?: boolean }>('/api/v1/mcp/resync', {
+        method: 'POST',
+        body: '{}',
+      });
+      await loadMCP();
+      if (showToast) {
+        const count = rep.active_tools?.length ?? 0;
+        app.notify(
+          rep.changed
+            ? `Session MCP resynced (${count} active tool(s)).`
+            : `Session MCP up to date (${count} active tool(s)).`,
+          'success'
+        );
+      }
+    } catch (ex) {
+      if (showToast) {
+        mcpErr = ex instanceof Error ? ex.message : 'Failed to resync active session MCP.';
+      }
+    }
+  }
+
   async function saveMCP(enable: boolean) {
     mcpErr = '';
     const trimmed = formName.trim();
@@ -279,7 +302,11 @@
         });
       }
       resetMCPForm();
-      await loadMCP();
+      if (enable) {
+        await resyncSession(false);
+      } else {
+        await loadMCP();
+      }
       app.notify(enable ? `Saved & enabled MCP "${trimmed}".` : `Saved MCP draft "${trimmed}".`, 'success');
     } catch (ex) {
       mcpErr = ex instanceof Error ? ex.message : 'Failed to save MCP server.';
@@ -321,7 +348,7 @@
         method: 'POST',
         body: JSON.stringify({ enabled: !s.enabled }),
       });
-      await loadMCP();
+      await resyncSession(false);
     } catch (ex) {
       mcpErr = ex instanceof Error ? ex.message : 'Run Test Connection first before enabling.';
     } finally {
@@ -347,7 +374,7 @@
       if (editingName === s.name) {
         resetMCPForm();
       }
-      await loadMCP();
+      await resyncSession(false);
     } catch (ex) {
       mcpErr = ex instanceof Error ? ex.message : 'Failed to delete MCP server';
     } finally {
@@ -386,6 +413,7 @@
       <h2>MCP Servers</h2>
       <p class="subtitle">Connect external Model Context Protocol tools. New servers default to read-only safe presets.</p>
     </div>
+    <button type="button" class="btn btn-sm" disabled={mcpBusy} onclick={() => resyncSession(true)}>Resync Session</button>
   </header>
 
   <div class="mcp-grid">

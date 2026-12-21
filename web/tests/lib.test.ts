@@ -126,6 +126,8 @@ describe('autocomplete helpers', () => {
     assert.equal(matches.length, 1);
     assert.equal(matches[0].rel_path, 'src/App.svelte');
     assert.ok(filterSlashCommands('un').some((c) => c.cmd === '/undo'));
+    assert.ok(filterSlashCommands('us').some((c) => c.cmd === '/usage'));
+    assert.ok(filterSlashCommands('ins').some((c) => c.cmd === '/inspect db'));
     assert.equal(applyMentionReplacement('Open @src/A', 'src/App.svelte'), 'Open @src/App.svelte ');
   });
 });
@@ -186,6 +188,21 @@ describe('groupTimelineEntries', () => {
       assert.equal(grouped[1].items.length, 4);
       assert.deepEqual(grouped[1].toolNames, ['run_command', 'read_file', 'grep']);
       assert.equal(grouped[1].toolNameByCallId['c3'], 'grep');
+    }
+  });
+
+  it('falls back to persisted SQL toolName when preceding assistant message was condensed', () => {
+    const items: ChatTimelineItem[] = [
+      { id: 't1', kind: 'tool', content: 'line 1', toolCallId: 'call_opaque_1', toolName: 'read_file', targetPath: 'internal/core/engine.go' },
+      { id: 't2', kind: 'tool', content: 'line 2', toolCallId: 'call_opaque_2', toolName: 'code_lookup' },
+      { id: 'a1', kind: 'assistant', content: 'Done.' },
+    ];
+    const grouped = groupTimelineEntries(items, 'compact');
+    assert.equal(grouped[0].kind, 'tool-group');
+    if (grouped[0].kind === 'tool-group') {
+      assert.deepEqual(grouped[0].toolNames, ['read_file', 'code_lookup']);
+      assert.equal(grouped[0].toolNameByCallId['call_opaque_1'], 'read_file');
+      assert.equal(grouped[0].items[0].targetPath, 'internal/core/engine.go');
     }
   });
 

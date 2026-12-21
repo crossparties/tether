@@ -20,7 +20,7 @@ const (
 	HexCommandSuccess = "#A6E3A1"
 	HexDangerAlert    = "#F38BA8"
 	HexSideChatAccent = "#FAB387"
-	HexMutedMeta      = "#6C7086"
+	HexMutedMeta      = "#9CA3BD"
 	HexTextPrimary    = "#CDD6F4"
 )
 

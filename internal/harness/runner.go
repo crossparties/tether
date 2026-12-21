@@ -21,7 +21,6 @@ import (
 	"github.com/crossparties/tether/internal/core"
 	"github.com/crossparties/tether/internal/hooks"
 	"github.com/crossparties/tether/internal/mcp"
-	"github.com/crossparties/tether/internal/safety"
 	"github.com/crossparties/tether/internal/snapshot"
 	"github.com/crossparties/tether/internal/ui"
 )
@@ -227,6 +226,8 @@ type Runner struct {
 	frozenSystemPrompt   string
 	frozenTools          []openAITool
 	frozenExtTools       map[string]mcp.ExternalTool
+	mcpResyncPending     bool
+	alwaysUseMCP         bool
 	baselineRepoMapFiles map[string]bool
 	activeFileHashes     map[string]string
 	lastPromptMode       string
@@ -264,6 +265,9 @@ type Runner struct {
 	lastActivityAt    int64
 	stuckStreakCount  int
 	lastStuckSig      string
+	activeTurnID      string
+	activeStep        int
+	condenseEpoch     int
 
 	onEvent  func(kind, detail string)
 	execTool func(toolCall) string
@@ -304,6 +308,10 @@ func NewRunner(engine *core.Engine, cfg Config) *Runner {
 		activeFileHashes: make(map[string]string),
 		crews:            make(map[string]*crewHandle),
 		lastUserActivity: time.Now(),
+	}
+
+	if engine != nil && threadID != "" {
+		r.hydrateTelemetryStateLocked(threadID)
 	}
 
 	if cfg.ExternalMCP != nil {
@@ -686,6 +694,11 @@ func (r *Runner) LoadThread(threadID string) error {
 	if len(restored) > 1 {
 		r.mu.Lock()
 		r.history = restored
+		r.hydrateTelemetryStateLocked(threadID)
+		r.mu.Unlock()
+	} else {
+		r.mu.Lock()
+		r.hydrateTelemetryStateLocked(threadID)
 		r.mu.Unlock()
 	}
 	return nil
@@ -767,15 +780,22 @@ func extractTurnContextInjections(fullContent string) (string, []string) {
 }
 
 func (r *Runner) persistMessageEvent(role, usageID string, msg chatMessage) {
+	_ = r.persistMessageEventWithMeta(role, usageID, "", "", "", msg)
+}
+
+func (r *Runner) persistMessageEventWithMeta(role, usageID, turnID, toolName, targetPath string, msg chatMessage) int {
 	r.mu.RLock()
 	eng := r.engine
 	threadID := r.effectiveThreadIDLocked()
 	crewID := r.crewID
 	prov := r.cfg.Provider
 	model := r.cfg.Model
+	if turnID == "" {
+		turnID = r.activeTurnID
+	}
 	r.mu.RUnlock()
 	if eng == nil || threadID == "" {
-		return
+		return 0
 	}
 	if usageID == "" {
 		usageID = "main"
@@ -811,15 +831,76 @@ func (r *Runner) persistMessageEvent(role, usageID string, msg chatMessage) {
 
 	payload, err := json.Marshal(ev)
 	if err != nil {
+		return 0
+	}
+	appended, err := eng.AppendThreadEvent(core.ConversationEvent{
+		ThreadID:    threadID,
+		CrewID:      crewID,
+		TurnID:      turnID,
+		Role:        role,
+		UsageID:     usageID,
+		Visibility:  ev.Visibility,
+		Channel:     ev.Channel,
+		ToolName:    toolName,
+		TargetPath:  targetPath,
+		PayloadJSON: string(payload),
+		TokenEst:    EstimateMessagesTokens([]chatMessage{msg}),
+	})
+	if err != nil {
+		return 0
+	}
+	return appended.Seq
+}
+
+// persistPausedEvent records a visible "paused" card to conversation_events when
+// stuck_detection pauses a turn. Notice PayloadJSON omits "role" intentionally so
+// LoadThreadHistory skips it during LLM prompt reconstruction while Web UI / exports see it.
+func (r *Runner) persistPausedEvent(se *StuckError) {
+	if r == nil || se == nil {
+		return
+	}
+	r.mu.RLock()
+	eng := r.engine
+	threadID := r.effectiveThreadIDLocked()
+	crewID := r.crewID
+	turnID := r.activeTurnID
+	r.mu.RUnlock()
+	if eng == nil || threadID == "" {
+		return
+	}
+	usageID := "main"
+	if crewID != "" {
+		usageID = "crew:" + crewID
+	}
+	payload, err := json.Marshal(map[string]any{
+		"kind":       "paused",
+		"content":    se.Error(),
+		"visibility": "visible",
+		"channel":    "chat",
+		"pause_meta": map[string]any{
+			"reason":     "stuck_detection",
+			"kind":       se.Kind,
+			"tool":       se.Tool,
+			"args_brief": se.ArgsBrief,
+			"repeat":     se.Repeat,
+			"hint":       se.Hint,
+			"resumable":  se.Resumable,
+		},
+	})
+	if err != nil {
 		return
 	}
 	_, _ = eng.AppendThreadEvent(core.ConversationEvent{
 		ThreadID:    threadID,
 		CrewID:      crewID,
-		Role:        role,
+		TurnID:      turnID,
+		Role:        "paused",
 		UsageID:     usageID,
+		Visibility:  "visible",
+		Channel:     "chat",
+		ToolName:    se.Tool,
 		PayloadJSON: string(payload),
-		TokenEst:    EstimateMessagesTokens([]chatMessage{msg}),
+		TokenEst:    (len(se.Error()) + 3) / 4,
 	})
 }
 
@@ -1049,16 +1130,21 @@ func (r *Runner) Run(ctx context.Context, prompt string) (string, error) {
 	return r.runWithOptions(ctx, prompt, nil, nil)
 }
 
-func (r *Runner) runWithOptions(ctx context.Context, prompt string, out io.Writer, onDelta func(kind, text string)) (string, error) {
-	r.turnMu.Lock()
-	defer r.turnMu.Unlock()
+type turnSetup struct {
+	turnID       string
+	effectiveOut io.Writer
+	maxSteps     int
+	snapProv     string
+	usageID      string
+	userMsg      chatMessage
+	staged       stagedTurnDelta
+	apiTools     []openAITool
+	messages     []chatMessage
+}
 
-	if err := r.ensureActiveKey(ctx); err != nil {
-		return "", err
-	}
-
+func (r *Runner) prepareTurn(ctx context.Context, prompt string, out io.Writer) turnSetup {
 	turnID := r.nextTurnID()
-	head, apiTools := r.ensureFrozenHead()
+	head, apiTools := r.ensureSessionHeadForTurn(ctx, prompt)
 	userContent, staged := r.prepareTurnUserContent(prompt)
 
 	r.mu.Lock()
@@ -1081,18 +1167,11 @@ func (r *Runner) runWithOptions(ctx context.Context, prompt string, out io.Write
 	if r.mcp != nil && r.engine != nil {
 		r.mcp.SetSnapshotContext(snapshot.New(r.engine.Workspace), turnID, crewID)
 	}
-	if r.mcp != nil {
-		r.mcp.SetTurnContext(ctx)
-		defer r.mcp.SetTurnContext(nil)
-	}
 
 	userMsg := chatMessage{Role: "user", Content: userContent}
 	var messages []chatMessage
 	if len(historyCopy) == 0 {
-		messages = []chatMessage{
-			{Role: "system", Content: head},
-			userMsg,
-		}
+		messages = []chatMessage{{Role: "system", Content: head}, userMsg}
 	} else {
 		// Strict Append-Only: NEVER overwrite messages[0] or mutate prior history entries.
 		messages = append(historyCopy, userMsg)
@@ -1111,14 +1190,28 @@ func (r *Runner) runWithOptions(ctx context.Context, prompt string, out io.Write
 		}
 	}
 
-	var lastStreamActTime int64
-	var lastStreamActKind string
-	wrappedOnDelta := func(kind, text string) {
+	return turnSetup{
+		turnID:       turnID,
+		effectiveOut: effectiveOut,
+		maxSteps:     maxSteps,
+		snapProv:     snapProv,
+		usageID:      usageID,
+		userMsg:      userMsg,
+		staged:       staged,
+		apiTools:     apiTools,
+		messages:     messages,
+	}
+}
+
+func (r *Runner) wrapStreamDelta(onDelta func(kind, text string)) func(kind, text string) {
+	var lastTime int64
+	var lastKind string
+	return func(kind, text string) {
 		if kind == "content" || kind == "reasoning" {
 			nowMs := time.Now().UnixMilli()
-			if kind != lastStreamActKind || nowMs-lastStreamActTime >= 1500 {
-				lastStreamActKind = kind
-				lastStreamActTime = nowMs
+			if kind != lastKind || nowMs-lastTime >= 1500 {
+				lastKind = kind
+				lastTime = nowMs
 				if kind == "reasoning" {
 					r.emitActivity("streaming", "Thinking…", "")
 				} else {
@@ -1130,38 +1223,47 @@ func (r *Runner) runWithOptions(ctx context.Context, prompt string, out io.Write
 			onDelta(kind, text)
 		}
 	}
+}
 
-	var lastCallSig, lastErrSig, lastStepSig, lastTrivialOutHash string
-	callStreak, errStreak, stepStreak, trivialOutStreak := 0, 0, 0, 0
-	seenCallCounts := make(map[string]int)
-	familyCounts := make(map[string]int)
-	familyWarned := make(map[string]bool)
-	var stepSigHistory []string
-	cycleWarned := false
+func (r *Runner) runWithOptions(ctx context.Context, prompt string, out io.Writer, onDelta func(kind, text string)) (string, error) {
+	r.turnMu.Lock()
+	defer r.turnMu.Unlock()
+
+	if err := r.ensureActiveKey(ctx); err != nil {
+		return "", err
+	}
+
+	ts := r.prepareTurn(ctx, prompt, out)
+	r.mu.Lock()
+	r.activeTurnID = ts.turnID
+	r.activeStep = 0
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		r.activeTurnID = ""
+		r.activeStep = 0
+		r.mu.Unlock()
+	}()
+	if r.mcp != nil {
+		r.mcp.SetTurnContext(ctx)
+		defer r.mcp.SetTurnContext(nil)
+	}
+
+	messages := ts.messages
+	wrappedOnDelta := r.wrapStreamDelta(onDelta)
+	guard := newTurnGuard()
 	step0Committed := false
 
-	// 2. Agentic Tool-Execution Loop (strictly append-only; no per-step sliding compaction)
-	for step := 0; maxSteps <= 0 || step < maxSteps; step++ {
+	for step := 0; ts.maxSteps <= 0 || step < ts.maxSteps; step++ {
+		r.mu.Lock()
+		r.activeStep = step + 1
+		r.mu.Unlock()
 		if step > 0 {
-			if should, _ := r.ShouldCondenseMidTurn(messages); should {
-				r.emitActivityWithMeta("condensing", "Compacting conversation context…", "", dispatchActivityMeta{
-					Step:         step + 1,
-					MessageCount: len(messages),
-					EstTokens:    EstimateMessagesTokens(messages),
-					Channel:      "background",
-				})
-				if condensed, res, cerr := r.condenseMessages(ctx, messages, true); cerr == nil && res.Condensed {
-					messages = condensed
-					r.mu.Lock()
-					r.invalidateCondensedFileHashesLocked(messages)
-					r.mu.Unlock()
-				}
-			}
+			messages = r.maybeCondenseMidTurn(ctx, step, messages, guard)
 		}
 
-		// Describe concretely what is being sent to the AI server on this step.
 		dispatchPreview := buildStepDispatchPreview(step, prompt, messages)
-		r.emitActivityWithMeta("calling_llm", fmt.Sprintf("Step %d · %s", step+1, dispatchPreview), "", dispatchActivityMeta{
+		r.emitActivityWithMeta("calling_llm", dispatchPreview, "", dispatchActivityMeta{
 			Step:          step + 1,
 			MessageCount:  len(messages),
 			EstTokens:     EstimateMessagesTokens(messages),
@@ -1169,281 +1271,249 @@ func (r *Runner) runWithOptions(ctx context.Context, prompt string, out io.Write
 			Channel:       "chat",
 		})
 
-		msg, finishReason, err := r.callAPIWithFailoverUsageID(ctx, usageID, messages, apiTools, effectiveOut, wrappedOnDelta)
+		msg, finishReason, err := r.callAPIWithFailoverUsageID(ctx, ts.usageID, messages, ts.apiTools, ts.effectiveOut, wrappedOnDelta)
+		if err == nil {
+			if !step0Committed {
+				step0Committed = true
+				r.commitTurnDelta(ts.staged)
+				r.persistMessageEventWithMeta("user", ts.usageID, ts.turnID, "", "", ts.userMsg)
+			}
+			msg, finishReason, err = r.continueTruncatedProse(ctx, ts.usageID, messages, ts.apiTools, msg, finishReason, ts.effectiveOut, onDelta)
+		}
 		if err != nil {
 			if step0Committed {
-				r.commitPartialTurnHistory(messages, usageID)
+				r.commitPartialTurnHistory(messages, ts.usageID)
 			}
 			return "", err
 		}
-		if !step0Committed {
-			step0Committed = true
-			r.commitTurnDelta(staged)
-			if r.engine != nil {
-				_ = r.engine.AddContext(snapProv, "user", prompt)
-			}
-			r.persistMessageEvent("user", usageID, userMsg)
-		}
 
-		// Handle finish_reason == "length" prose continuation on supported endpoints.
-		curSnap := r.snapshotCallConfig()
-		if finishReason == "length" && len(msg.ToolCalls) == 0 && supportsPrefixContinuation(curSnap.provider) && strings.TrimSpace(msg.Content) != "" {
-			for range defaultMaxLengthContinue {
-				contMsgs := append(append([]chatMessage{}, messages...), chatMessage{
-					Role:    "assistant",
-					Content: msg.Content,
-					Prefix:  true,
-				})
-				nextMsg, nextFinish, cerr := r.callAPIWithFailoverUsageID(ctx, usageID, contMsgs, apiTools, effectiveOut, onDelta)
-				if cerr != nil {
-					if step0Committed {
-						r.commitPartialTurnHistory(messages, usageID)
-					}
-					return "", cerr
-				}
-				if nextMsg.ReasoningContent != "" {
-					msg.ReasoningContent += nextMsg.ReasoningContent
-				}
-				msg.Content += nextMsg.Content
-				if len(nextMsg.ToolCalls) > 0 {
-					msg.ToolCalls = nextMsg.ToolCalls
-					finishReason = nextFinish
-					break
-				}
-				finishReason = nextFinish
-				if finishReason != "length" {
-					break
-				}
-			}
-		}
-
-		// While streaming, reasoning and intermediate text were already delivered live
-		// through onDelta; printing them again would duplicate them in the transcript.
-		if msg.ReasoningContent != "" && onDelta == nil {
-			r.writef(effectiveOut, "💭 [reasoning] %s\n", strings.TrimSpace(msg.ReasoningContent))
-		}
-		if len(msg.ToolCalls) > 0 && strings.TrimSpace(msg.Content) != "" && onDelta == nil {
-			r.writef(effectiveOut, "\n%s\n", strings.TrimSpace(msg.Content))
-		}
-		messages = append(messages, msg)
-		r.persistMessageEvent("assistant", usageID, msg)
-
-		curSnap = r.snapshotCallConfig()
+		messages = r.recordAssistantStep(ts.usageID, messages, msg, ts.effectiveOut, onDelta)
 		if len(msg.ToolCalls) == 0 {
-			r.mu.Lock()
-			r.history = messages
-			r.resetStuckStreakLocked()
-			r.mu.Unlock()
-			if r.engine != nil {
-				_ = r.engine.AddContext(curSnap.provider, "assistant", msg.Content)
-			}
-			return msg.Content, nil
+			return r.finishTurnSuccess(messages, msg.Content), nil
 		}
-
-		// Handle finish_reason == "length" inside partial tool_calls: do NOT prefill partial JSON;
-		// emit an explicit split-chunk nudge so the model retries with smaller tool calls.
 		if finishReason == "length" {
-			r.writef(effectiveOut, "⚠ [length-limit] tool_calls truncated (finish_reason=length); requesting split-chunk retry\n")
-			msgRef := &messages[len(messages)-1]
-			for i := range msgRef.ToolCalls {
-				if msgRef.ToolCalls[i].ID == "" {
-					msgRef.ToolCalls[i].ID = fmt.Sprintf("call_trunc_%d_%d", step, i)
-				}
-				toolMsg := chatMessage{
-					Role:       "tool",
-					ToolCallID: msgRef.ToolCalls[i].ID,
-					Content: fmt.Sprintf(
-						"TRUNCATED TOOL CALL (finish_reason=length) for %s: output hit max_tokens inside tool_calls arguments. Do NOT prefill partial JSON and do NOT repeat a monolithic payload; split into smaller incremental chunks and retry.",
-						msgRef.ToolCalls[i].Function.Name,
-					),
-				}
-				messages = append(messages, toolMsg)
-				r.persistMessageEvent("tool", usageID, toolMsg)
-			}
+			messages = r.appendTruncatedToolNudges(step, ts.usageID, messages, ts.effectiveOut)
 			continue
 		}
 
 		if ctx.Err() != nil {
-			r.commitPartialTurnHistory(messages, usageID)
+			r.commitPartialTurnHistory(messages, ts.usageID)
 			return "", ctx.Err()
 		}
-		outcomes := r.executeToolCallsStatusWithCtx(ctx, msg.ToolCalls, effectiveOut)
+		outcomes, skippedDup := guard.ExecuteWithDedup(ctx, r, msg.ToolCalls, ts.effectiveOut)
 		if ctx.Err() != nil {
-			r.commitPartialTurnHistory(messages, usageID)
+			guard.FlushToolTraces(r, msg.ToolCalls, outcomes, skippedDup, nil)
+			r.commitPartialTurnHistory(messages, ts.usageID)
 			return "", ctx.Err()
 		}
-		stepSigs := make([]string, len(msg.ToolCalls))
-		stepToolMsgs := make([]chatMessage, len(msg.ToolCalls))
-		var stuckKind, stuckTool, stuckArgs, stuckSig string
-		stuckRepeat := 0
-		mutatedInStep := false
-		silentStep := strings.TrimSpace(msg.Content) == ""
-		for i, tc := range msg.ToolCalls {
-			outText := outcomes[i].text
-			// If a file mutation succeeds, prior read/check signatures are no longer stale duplicates.
-			if !outcomes[i].isErr && (tc.Function.Name == "write_file" || tc.Function.Name == "edit_file") {
-				clear(seenCallCounts)
-				clear(familyCounts)
-				clear(familyWarned)
-				lastTrivialOutHash = ""
-				trivialOutStreak = 0
-				mutatedInStep = true
-			}
-			sig := toolCallSignature(tc.Function.Name, tc.Function.Arguments, outText)
-			stepSigs[i] = sig
-			seenCallCounts[sig]++
-			if sig == lastCallSig {
-				callStreak++
-			} else {
-				lastCallSig = sig
-				callStreak = 1
-			}
-			if outcomes[i].isErr {
-				esig := toolCallErrSignature(tc.Function.Name, tc.Function.Arguments)
-				if esig == lastErrSig {
-					errStreak++
-				} else {
-					lastErrSig = esig
-					errStreak = 1
-				}
-			} else {
-				lastErrSig = ""
-				errStreak = 0
-			}
 
-			// Detect piped shell command-family micro-verification loops (e.g. same `grep ... -A 14 file | grep -c <token>`)
-			fam := commandFamilySignature(tc.Function.Name, tc.Function.Arguments)
-			if fam != "" {
-				familyCounts[fam]++
-			}
-			// Detect silent identical trivial outputs (e.g. "1\n" repeated across many tool calls without edits)
-			trimmedOut := strings.TrimSpace(outText)
-			if silentStep && !mutatedInStep && len(trimmedOut) <= 32 {
-				sum := sha256.Sum256([]byte(trimmedOut))
-				h := fmt.Sprintf("%x", sum[:8])
-				if h == lastTrivialOutHash {
-					trivialOutStreak++
-				} else {
-					lastTrivialOutHash = h
-					trivialOutStreak = 1
-				}
-			} else {
-				lastTrivialOutHash = ""
-				trivialOutStreak = 0
-			}
-
-			if isReadOnlyToolCall(tc) && seenCallCounts[sig] == 2 {
-				outText += "\n\n[TETHER HARNESS NOTICE: You have already executed this exact read/search tool call earlier in this turn and received the same output. Do NOT re-read the same files in a loop; synthesize what you already know and provide your answer or proceed to the next distinct step.]"
-			} else if !isReadOnlyToolCall(tc) && (callStreak == 2 || errStreak == 2 || seenCallCounts[sig] == 2) {
-				outText += "\n\n[TETHER HARNESS WARNING: This exact tool call or error has already returned the same result twice in this turn. Do NOT repeat the same command or arguments again; synthesize what you already observed, change your approach, or ask the user for guidance.]"
-			} else if fam != "" && familyCounts[fam] == 6 && !familyWarned[fam] {
-				familyWarned[fam] = true
-				outText += "\n\n[TETHER HARNESS WARNING: You have run variations of the exact same piped base command 6 times without editing files. Stop micro-verifying line-by-line; use read_file once if needed or synthesize your answer now.]"
-			} else if trivialOutStreak == 8 {
-				outText += "\n\n[TETHER HARNESS WARNING: 8 consecutive silent tool calls returned the exact same tiny output without any file edits. Stop spinning and synthesize your response or change strategy now.]"
-			}
-			stepToolMsgs[i] = chatMessage{
-				Role:       "tool",
-				ToolCallID: tc.ID,
-				Content:    outText,
-			}
-			if stuckTool == "" {
-				switch {
-				case callStreak >= defaultStuckRepeatLimit:
-					stuckKind = "tool_repeat"
-					stuckTool = tc.Function.Name
-					stuckArgs = tc.Function.Arguments
-					stuckSig = sig
-					stuckRepeat = callStreak
-				case errStreak >= defaultStuckRepeatLimit:
-					stuckKind = "error_repeat"
-					stuckTool = tc.Function.Name
-					stuckArgs = tc.Function.Arguments
-					stuckSig = toolCallErrSignature(tc.Function.Name, tc.Function.Arguments)
-					stuckRepeat = errStreak
-				case (len(msg.ToolCalls) > 1 && seenCallCounts[sig] >= defaultStuckRepeatLimit) || seenCallCounts[sig] >= 4:
-					stuckKind = "total_repeat"
-					stuckTool = tc.Function.Name
-					stuckArgs = tc.Function.Arguments
-					stuckSig = sig
-					stuckRepeat = seenCallCounts[sig]
-				case fam != "" && familyCounts[fam] >= 10:
-					stuckKind = "family_spin"
-					stuckTool = tc.Function.Name
-					stuckArgs = strings.TrimPrefix(fam, "run_command:")
-					stuckSig = fam
-					stuckRepeat = familyCounts[fam]
-				case trivialOutStreak >= 12:
-					stuckKind = "output_stagnation"
-					stuckTool = tc.Function.Name
-					stuckArgs = tc.Function.Arguments
-					stuckSig = "trivial_out:" + lastTrivialOutHash
-					stuckRepeat = trivialOutStreak
-				}
-			}
-		}
-
-		sortedStepSigs := append([]string(nil), stepSigs...)
-		sort.Strings(sortedStepSigs)
-		stepSig := strings.Join(sortedStepSigs, "|")
-		if mutatedInStep {
-			stepSigHistory = nil
-			lastStepSig = ""
-			stepStreak = 0
-		} else if stepSig != "" {
-			stepSigHistory = append(stepSigHistory, stepSig)
-		}
-		cyclePeriod, cycleCount := detectOscillationCycle(stepSigHistory)
-		if stuckTool == "" && cyclePeriod > 0 && cycleCount == 2 && !cycleWarned && len(stepToolMsgs) > 0 {
-			cycleWarned = true
-			stepToolMsgs[len(stepToolMsgs)-1].Content += fmt.Sprintf(
-				"\n\n[TETHER HARNESS WARNING: Detected an oscillating %d-step tool cycle repeating without progress. Break out of this loop by changing strategy, inspecting the root error, or asking the user.]",
-				cyclePeriod,
-			)
-		}
-		for _, toolMsg := range stepToolMsgs {
+		stepToolMsgs, trig := guard.ObserveStep(r, msg, outcomes, skippedDup)
+		evSeqs := make([]int, len(stepToolMsgs))
+		for idx, toolMsg := range stepToolMsgs {
 			messages = append(messages, toolMsg)
-			r.persistMessageEvent("tool", usageID, toolMsg)
-		}
-
-		if stuckTool != "" {
-			return "", r.buildStuckPause(stuckKind, stuckTool, stuckArgs, stuckSig, stuckRepeat, messages, effectiveOut, onDelta)
-		}
-
-		if stepSig != "" && stepSig == lastStepSig {
-			stepStreak++
-		} else {
-			lastStepSig = stepSig
-			stepStreak = 1
-		}
-		if stepStreak >= defaultStuckRepeatLimit {
-			toolLabel := ""
-			if len(msg.ToolCalls) > 0 {
-				toolLabel = msg.ToolCalls[0].Function.Name
+			tName, tPath := "", ""
+			if idx < len(msg.ToolCalls) {
+				tName = msg.ToolCalls[idx].Function.Name
+				tPath = inspectTargetPath(msg.ToolCalls[idx])
 			}
-			return "", r.buildStuckPause("batch_repeat", toolLabel, "", stepSig, stepStreak, messages, effectiveOut, onDelta)
+			evSeqs[idx] = r.persistMessageEventWithMeta("tool", ts.usageID, ts.turnID, tName, tPath, toolMsg)
 		}
-		if cyclePeriod > 0 && cycleCount >= 3 {
-			toolLabel := ""
-			if len(msg.ToolCalls) > 0 {
-				toolLabel = msg.ToolCalls[0].Function.Name
+		guard.FlushToolTraces(r, msg.ToolCalls, outcomes, skippedDup, evSeqs)
+		if trig != nil {
+			if shouldSynthesizeReadOnly(trig, guard.readOnlySteps, r.depth) {
+				if ans, ok := r.synthesizeReadOnlyFinal(ctx, ts.usageID, messages, trig, ts.effectiveOut, wrappedOnDelta); ok {
+					return ans, nil
+				}
 			}
-			cycleSig := strings.Join(stepSigHistory[len(stepSigHistory)-cyclePeriod:], "->")
-			return "", r.buildStuckPause("cycle_repeat", toolLabel, "", cycleSig, cycleCount, messages, effectiveOut, onDelta)
+			return "", r.buildStuckPause(trig.kind, trig.tool, trig.args, trig.sig, trig.repeat, messages, ts.effectiveOut, onDelta)
 		}
 	}
 
-	// Persist the full working history so typing "continue" actually resumes the
-	// same task. Compaction is deliberately skipped here: dropping the tool
-	// results the model had just produced was what turned a pause into a restart.
+	return "", r.pauseAfterMaxSteps(ts.maxSteps, messages)
+}
+
+func shouldSynthesizeReadOnly(trig *stuckTrigger, readOnlySteps, depth int) bool {
+	if trig == nil || !trig.readOnly || depth != 0 {
+		return false
+	}
+	switch trig.kind {
+	case "file_spin", "read_budget", "vendor_spin", "shell_grep_spin":
+		return true
+	default:
+		return readOnlySteps >= 6
+	}
+}
+
+// synthesizeReadOnlyFinal forces one final tool-free LLM completion when a Main
+// read-only exploration loop repeats or hits its read budget, turning a raw
+// inspection trace into a usable answer instead of aborting with StuckError.
+// Preserves left-to-right KV-cache prefix by sending identical frozenTools with
+// tool_choice="none" first, falling back cleanly to tools=nil on provider 400/422.
+func (r *Runner) synthesizeReadOnlyFinal(
+	ctx context.Context,
+	usageID string,
+	messages []chatMessage,
+	trig *stuckTrigger,
+	effectiveOut io.Writer,
+	onDelta func(kind, text string),
+) (string, bool) {
+	if len(messages) == 0 {
+		return "", false
+	}
+	synthMsgs := append([]chatMessage(nil), messages...)
+	last := &synthMsgs[len(synthMsgs)-1]
+	last.Content += fmt.Sprintf(
+		"\n\n[TETHER HARNESS: Read-only exploration halted (%s). Do NOT request further tools; synthesize a clear, complete final answer from the evidence already gathered.]",
+		trig.kind,
+	)
+	r.emitActivityWithMeta("calling_llm", "Synthesizing final answer…", "", dispatchActivityMeta{
+		MessageCount: len(synthMsgs),
+		EstTokens:    EstimateMessagesTokens(synthMsgs),
+		Channel:      "chat",
+	})
+
+	r.mu.RLock()
+	toolsCopy := append([]openAITool(nil), r.frozenTools...)
+	r.mu.RUnlock()
+
+	var synthMsg chatMessage
+	var err error
+	if len(toolsCopy) > 0 {
+		synthMsg, _, err = r.callAPIWithFailoverOptions(ctx, usageID, synthMsgs, toolsCopy, true, effectiveOut, onDelta)
+		needsFallback := false
+		if err != nil {
+			var aerr *apiError
+			if errors.As(err, &aerr) && (aerr.StatusCode == http.StatusBadRequest || aerr.StatusCode == http.StatusUnprocessableEntity) {
+				needsFallback = true
+			}
+		} else if len(synthMsg.ToolCalls) > 0 || strings.TrimSpace(synthMsg.Content) == "" {
+			needsFallback = true
+		}
+		if needsFallback {
+			synthMsg, _, err = r.callAPIWithFailoverUsageID(ctx, usageID, synthMsgs, nil, effectiveOut, onDelta)
+		}
+	} else {
+		synthMsg, _, err = r.callAPIWithFailoverUsageID(ctx, usageID, synthMsgs, nil, effectiveOut, onDelta)
+	}
+	if err != nil || len(synthMsg.ToolCalls) > 0 || strings.TrimSpace(synthMsg.Content) == "" {
+		return "", false
+	}
+	messages = r.recordAssistantStep(usageID, messages, synthMsg, effectiveOut, onDelta)
+	return r.finishTurnSuccess(messages, synthMsg.Content), true
+}
+
+func (r *Runner) recordAssistantStep(usageID string, messages []chatMessage, msg chatMessage, effectiveOut io.Writer, onDelta func(string, string)) []chatMessage {
+	if msg.ReasoningContent != "" && onDelta == nil {
+		r.writef(effectiveOut, "💭 [reasoning] %s\n", strings.TrimSpace(msg.ReasoningContent))
+	}
+	if len(msg.ToolCalls) > 0 && strings.TrimSpace(msg.Content) != "" && onDelta == nil {
+		r.writef(effectiveOut, "\n%s\n", strings.TrimSpace(msg.Content))
+	}
+	messages = append(messages, msg)
+	r.persistMessageEvent("assistant", usageID, msg)
+	return messages
+}
+
+func (r *Runner) finishTurnSuccess(messages []chatMessage, content string) string {
 	r.mu.Lock()
 	r.history = messages
-	prov := r.cfg.Provider
+	r.resetStuckStreakLocked()
 	r.mu.Unlock()
-	if r.engine != nil {
-		_ = r.engine.AddContext(prov, "assistant", fmt.Sprintf("[paused after %d tool steps — type 'continue' to resume]", maxSteps))
+	r.persistRuntimeState(0)
+	return content
+}
+
+func (r *Runner) pauseAfterMaxSteps(maxSteps int, messages []chatMessage) error {
+	r.mu.Lock()
+	r.history = messages
+	r.mu.Unlock()
+	r.QueueTailNotice(fmt.Sprintf("[paused after %d tool steps — type 'continue' to resume]", maxSteps))
+	return fmt.Errorf("paused after %d steps (type 'continue' or 'lanjutkan' to resume)", maxSteps)
+}
+
+func (r *Runner) maybeCondenseMidTurn(ctx context.Context, step int, messages []chatMessage, guard *turnGuard) []chatMessage {
+	should, _ := r.ShouldCondenseMidTurn(messages)
+	if !should {
+		return messages
 	}
-	return "", fmt.Errorf("paused after %d steps (type 'continue' or 'lanjutkan' to resume)", maxSteps)
+	r.emitActivityWithMeta("condensing", "Compacting conversation context…", "", dispatchActivityMeta{
+		Step:         step + 1,
+		MessageCount: len(messages),
+		EstTokens:    EstimateMessagesTokens(messages),
+		Channel:      "background",
+	})
+	condensed, res, cerr := r.condenseMessages(ctx, messages, true)
+	if cerr != nil || !res.Condensed {
+		return messages
+	}
+	guard.Reset()
+	r.mu.Lock()
+	r.invalidateCondensedFileHashesLocked(condensed)
+	r.mu.Unlock()
+	return condensed
+}
+
+func (r *Runner) continueTruncatedProse(
+	ctx context.Context,
+	usageID string,
+	messages []chatMessage,
+	apiTools []openAITool,
+	msg chatMessage,
+	finishReason string,
+	effectiveOut io.Writer,
+	onDelta func(kind, text string),
+) (chatMessage, string, error) {
+	curSnap := r.snapshotCallConfig()
+	if finishReason != "length" || len(msg.ToolCalls) > 0 || !supportsPrefixContinuation(curSnap.provider) || strings.TrimSpace(msg.Content) == "" {
+		return msg, finishReason, nil
+	}
+	for range defaultMaxLengthContinue {
+		contMsgs := append(append([]chatMessage{}, messages...), chatMessage{
+			Role:    "assistant",
+			Content: msg.Content,
+			Prefix:  true,
+		})
+		nextMsg, nextFinish, cerr := r.callAPIWithFailoverUsageID(ctx, usageID, contMsgs, apiTools, effectiveOut, onDelta)
+		if cerr != nil {
+			return msg, finishReason, cerr
+		}
+		if nextMsg.ReasoningContent != "" {
+			msg.ReasoningContent += nextMsg.ReasoningContent
+		}
+		msg.Content += nextMsg.Content
+		if len(nextMsg.ToolCalls) > 0 {
+			msg.ToolCalls = nextMsg.ToolCalls
+			return msg, nextFinish, nil
+		}
+		finishReason = nextFinish
+		if finishReason != "length" {
+			break
+		}
+	}
+	return msg, finishReason, nil
+}
+
+// appendTruncatedToolNudges handles finish_reason == "length" inside partial tool_calls:
+// never prefill partial JSON; emit an explicit split-chunk nudge so the model retries cleanly.
+func (r *Runner) appendTruncatedToolNudges(step int, usageID string, messages []chatMessage, effectiveOut io.Writer) []chatMessage {
+	r.writef(effectiveOut, "⚠ [length-limit] tool_calls truncated (finish_reason=length); requesting split-chunk retry\n")
+	msgRef := &messages[len(messages)-1]
+	for i := range msgRef.ToolCalls {
+		if msgRef.ToolCalls[i].ID == "" {
+			msgRef.ToolCalls[i].ID = fmt.Sprintf("call_trunc_%d_%d", step, i)
+		}
+		toolMsg := chatMessage{
+			Role:       "tool",
+			ToolCallID: msgRef.ToolCalls[i].ID,
+			Content: fmt.Sprintf(
+				"TRUNCATED TOOL CALL (finish_reason=length) for %s: output hit max_tokens inside tool_calls arguments. Do NOT prefill partial JSON and do NOT repeat a monolithic payload; split into smaller incremental chunks and retry.",
+				msgRef.ToolCalls[i].Function.Name,
+			),
+		}
+		messages = append(messages, toolMsg)
+		r.persistMessageEvent("tool", usageID, toolMsg)
+	}
+	return messages
 }
 
 func supportsPrefixContinuation(provider string) bool {
@@ -1452,27 +1522,57 @@ func supportsPrefixContinuation(provider string) bool {
 
 func buildStepDispatchPreview(step int, userPrompt string, messages []chatMessage) string {
 	if step == 0 {
-		brief := SanitizeBriefText(userPrompt, 96)
-		if brief == "" {
-			return "Sending user prompt"
-		}
-		return "User prompt: " + brief
+		return "Analyzing request…"
 	}
 	toolCount := 0
+	assistantIdx := -1
 	for i := len(messages) - 1; i >= 0; i-- {
 		if messages[i].Role == "tool" {
 			toolCount++
 		} else {
+			if messages[i].Role == "assistant" && len(messages[i].ToolCalls) > 0 {
+				assistantIdx = i
+			}
 			break
+		}
+	}
+	if assistantIdx >= 0 {
+		tcs := messages[assistantIdx].ToolCalls
+		var labels []string
+		for _, tc := range tcs {
+			var argMap map[string]any
+			_ = json.Unmarshal([]byte(tc.Function.Arguments), &argMap)
+			labels = append(labels, FormatToolActivity(tc.Function.Name, argMap))
+			if len(labels) == 2 {
+				break
+			}
+		}
+		if len(labels) == 1 && len(tcs) == 1 {
+			return SanitizeBriefText("Analyzing: "+labels[0], 96)
+		}
+		if len(labels) > 0 {
+			extra := ""
+			if len(tcs) > len(labels) {
+				extra = fmt.Sprintf(" +%d more", len(tcs)-len(labels))
+			}
+			return SanitizeBriefText("Analyzing: "+strings.Join(labels, ", ")+extra, 96)
 		}
 	}
 	if toolCount > 0 {
 		if toolCount == 1 {
-			return "Sending 1 tool result to AI"
+			return "Analyzing 1 tool result…"
 		}
-		return fmt.Sprintf("Sending %d tool results to AI", toolCount)
+		return fmt.Sprintf("Analyzing %d tool results…", toolCount)
 	}
 	return fmt.Sprintf("Continuing turn (%d messages)", len(messages))
+}
+
+func (r *Runner) isInspectableReadOnlyCall(tc toolCall) bool {
+	return r.isReadOnlyCall(tc) || (tc.Function.Name == "run_command" && isInspectionShellCommand(tc.Function.Arguments))
+}
+
+func (r *Runner) isDuplicateInspectableCall(tc toolCall) bool {
+	return r.isInspectableReadOnlyCall(tc)
 }
 
 func toolCallSignature(name, rawArgs, result string) string {
@@ -1489,23 +1589,6 @@ func toolCallErrSignature(name, rawArgs string) string {
 type toolOutcome struct {
 	text  string
 	isErr bool
-}
-
-func isReadOnlyToolCall(tc toolCall) bool {
-	switch tc.Function.Name {
-	case "read_file", "glob", "grep", "kb_search":
-		return true
-	case "todo_manage":
-		var p struct {
-			Action string `json:"action"`
-		}
-		if err := json.Unmarshal([]byte(strings.TrimSpace(tc.Function.Arguments)), &p); err == nil {
-			return strings.EqualFold(strings.TrimSpace(p.Action), "list")
-		}
-		return false
-	default:
-		return false
-	}
 }
 
 // executeToolCallsStatus executes contiguous read-only tool calls concurrently (bounded <= 4)
@@ -1540,9 +1623,9 @@ func (r *Runner) executeToolCallsStatusWithCtx(ctx context.Context, calls []tool
 			}
 			break
 		}
-		if isReadOnlyToolCall(calls[i]) {
+		if r.isReadOnlyCall(calls[i]) {
 			j := i + 1
-			for j < len(calls) && isReadOnlyToolCall(calls[j]) {
+			for j < len(calls) && r.isReadOnlyCall(calls[j]) {
 				j++
 			}
 			if j-i == 1 {
@@ -1591,9 +1674,9 @@ func (r *Runner) executeToolCallsStatusWithCtx(ctx context.Context, calls []tool
 		// tool calls (e.g. 5 write_file / edit_file / run_command calls), fire all required
 		// interactive approval gates in parallel so the user sees all 5 in the Approval List
 		// at once and can approve them in one batch, then execute the approved mutations in order.
-		if r.execTool == nil && r.mcp != nil && isBatchPreflightCandidate(calls[i]) {
+		if r.execTool == nil && r.mcp != nil && r.isBatchPreflightCandidate(calls[i]) {
 			j := i + 1
-			for j < len(calls) && isBatchPreflightCandidate(calls[j]) {
+			for j < len(calls) && r.isBatchPreflightCandidate(calls[j]) {
 				j++
 			}
 			if j-i > 1 {
@@ -1636,15 +1719,6 @@ func (r *Runner) executeToolCallsStatusWithCtx(ctx context.Context, calls []tool
 		i++
 	}
 	return results
-}
-
-func isBatchPreflightCandidate(tc toolCall) bool {
-	switch tc.Function.Name {
-	case "write_file", "edit_file", "run_command":
-		return !isReadOnlyToolCall(tc)
-	default:
-		return false
-	}
 }
 
 func (r *Runner) executeGuardedTool(tc toolCall) string {
@@ -1742,16 +1816,6 @@ func (r *Runner) executeGuardedToolStatusWithCtx(ctx context.Context, tc toolCal
 	return res, isErr
 }
 
-func isAllowedCoreRunnerTool(name string) bool {
-	switch name {
-	case "read_file", "write_file", "edit_file", "glob", "grep", "run_command",
-		"kb_search", "todo_manage", "mode_set", "decision_add":
-		return true
-	default:
-		return false
-	}
-}
-
 func (r *Runner) resolveFrozenExternalTool(name string) (mcp.ExternalTool, *mcp.ClientManager, bool) {
 	r.mu.RLock()
 	mgr := r.extMCP
@@ -1767,39 +1831,6 @@ func (r *Runner) resolveFrozenExternalTool(name string) (mcp.ExternalTool, *mcp.
 		}
 	}
 	return mcp.ExternalTool{}, nil, false
-}
-
-func (r *Runner) isReadOnlyExternalTool(name string) bool {
-	if !strings.HasPrefix(name, "mcp_") {
-		return false
-	}
-	if extTool, _, ok := r.resolveFrozenExternalTool(name); ok {
-		return extTool.ReadOnly
-	}
-	return false
-}
-
-func (r *Runner) isMutatingRunnerToolForRunner(name string, args map[string]any) bool {
-	if strings.HasPrefix(name, "mcp_") {
-		return !r.isReadOnlyExternalTool(name)
-	}
-	return isMutatingRunnerTool(name, args)
-}
-
-func isMutatingRunnerTool(name string, args map[string]any) bool {
-	switch name {
-	case "write_file", "edit_file", "mode_set", "decision_add":
-		return true
-	case "todo_manage":
-		action, _ := args["action"].(string)
-		return !strings.EqualFold(strings.TrimSpace(action), "list")
-	case "run_command":
-		cmd, _ := args["command"].(string)
-		ok, _ := safety.IsReadOnlyCommand(cmd)
-		return !ok
-	default:
-		return false
-	}
 }
 
 func (r *Runner) printToolAction(out io.Writer, name string, args map[string]any) {
@@ -1865,6 +1896,12 @@ func (r *Runner) printToolAction(out io.Writer, name string, args map[string]any
 	case "kb_search":
 		q, _ := args["query"].(string)
 		fmt.Fprintf(out, "🔧 [kb_search] %q\n", q)
+	case "code_lookup":
+		q, _ := args["query"].(string)
+		fmt.Fprintf(out, "🔧 [code_lookup] %q\n", q)
+	case "file_outline":
+		p, _ := args["path"].(string)
+		fmt.Fprintf(out, "🔧 [file_outline] %s\n", p)
 	case "todo_manage":
 		act, _ := args["action"].(string)
 		d, _ := args["description"].(string)
@@ -1928,6 +1965,10 @@ func (r *Runner) keyLabel(pool *KeyPool, keyID, fallbackProvider string) string 
 const maxTransientBackoffBudget = 10 * time.Second
 
 func (r *Runner) callAPIWithFailoverUsageID(ctx context.Context, usageID string, messages []chatMessage, tools []openAITool, out io.Writer, onDelta func(kind, text string)) (chatMessage, string, error) {
+	return r.callAPIWithFailoverOptions(ctx, usageID, messages, tools, false, out, onDelta)
+}
+
+func (r *Runner) callAPIWithFailoverOptions(ctx context.Context, usageID string, messages []chatMessage, tools []openAITool, toolChoiceNone bool, out io.Writer, onDelta func(kind, text string)) (chatMessage, string, error) {
 	pool := r.KeyPool()
 	gate := r.KeyGate()
 	maxAttempts := 4
@@ -1974,7 +2015,7 @@ func (r *Runner) callAPIWithFailoverUsageID(ctx context.Context, usageID string,
 			release = rel
 		}
 
-		r.emitActivityWithMeta("calling_llm", fmt.Sprintf("Waiting for %s…", snap.model), "", dispatchActivityMeta{
+		r.emitActivityMeta(dispatchActivityMeta{
 			Provider:     snap.provider,
 			Model:        snap.model,
 			MessageCount: len(reqMsgs),
@@ -1982,14 +2023,14 @@ func (r *Runner) callAPIWithFailoverUsageID(ctx context.Context, usageID string,
 			Channel:      "chat",
 		})
 		callStart := time.Now()
-		msg, finishReason, usage, err := r.callAPI(ctx, snap, reqMsgs, tools, onDelta)
+		msg, finishReason, usage, err := r.callAPIWithOptions(ctx, snap, reqMsgs, tools, toolChoiceNone, onDelta)
 		release()
 
 		if err == nil {
 			if usage.ttft <= 0 {
 				usage.ttft = time.Since(callStart)
 			}
-			r.recordCallUsageWithID(usageID, usage)
+			r.recordCallUsageWithMeta(usageID, snap, curKeyID, reqMsgs, tools, usage)
 			if pool != nil && curKeyID != "" {
 				pool.RecordSuccess(curKeyID, snap.provider, curLabel, usage.ttft, usage.cacheHit, usage.cacheMiss)
 			}
@@ -2128,6 +2169,10 @@ func (r *Runner) callAPIWithFailoverUsageID(ctx context.Context, usageID string,
 }
 
 func (r *Runner) prepareChatPayload(snap callSnapshot, messages []chatMessage, tools []openAITool, maxTokensOverride int, stream bool) (string, map[string]any) {
+	return r.prepareChatPayloadWithOptions(snap, messages, tools, false, maxTokensOverride, stream)
+}
+
+func (r *Runner) prepareChatPayloadWithOptions(snap callSnapshot, messages []chatMessage, tools []openAITool, toolChoiceNone bool, maxTokensOverride int, stream bool) (string, map[string]any) {
 	useCacheCtrl := SupportsCacheControl(snap.provider, snap.baseURL, snap.model)
 	payload := map[string]any{
 		"model":    snap.model,
@@ -2141,6 +2186,9 @@ func (r *Runner) prepareChatPayload(snap callSnapshot, messages []chatMessage, t
 	// DeepSeek API spec: omit "tools" completely when empty (sending "tools": null or [] is discouraged)
 	if len(tools) > 0 {
 		payload["tools"] = tools
+		if toolChoiceNone {
+			payload["tool_choice"] = "none"
+		}
 	}
 
 	targetURL := snap.baseURL
@@ -2176,7 +2224,11 @@ func (r *Runner) prepareChatPayload(snap callSnapshot, messages []chatMessage, t
 }
 
 func (r *Runner) callAPI(ctx context.Context, snap callSnapshot, messages []chatMessage, tools []openAITool, onDelta func(kind, text string)) (chatMessage, string, apiUsage, error) {
-	targetURL, payload := r.prepareChatPayload(snap, messages, tools, 0, onDelta != nil)
+	return r.callAPIWithOptions(ctx, snap, messages, tools, false, onDelta)
+}
+
+func (r *Runner) callAPIWithOptions(ctx context.Context, snap callSnapshot, messages []chatMessage, tools []openAITool, toolChoiceNone bool, onDelta func(kind, text string)) (chatMessage, string, apiUsage, error) {
+	targetURL, payload := r.prepareChatPayloadWithOptions(snap, messages, tools, toolChoiceNone, 0, onDelta != nil)
 	if onDelta != nil {
 		return r.streamRequest(ctx, snap, targetURL, payload, onDelta)
 	}
@@ -2228,13 +2280,22 @@ func (r *Runner) WarmCache(ctx context.Context) (bool, error) {
 	gate := r.keyGate
 	var msgs []chatMessage
 	if len(r.history) >= 2 {
-		msgs = []chatMessage{r.history[0], r.history[1]}
+		end := min(len(r.history), 4)
+		// Ensure prefix never ends on an unmatched assistant tool_call message.
+		for end > 2 && r.history[end-1].Role == "assistant" && len(r.history[end-1].ToolCalls) > 0 {
+			end--
+		}
+		msgs = append([]chatMessage(nil), r.history[:end]...)
+		if len(msgs) > 0 && msgs[len(msgs)-1].Role != "user" {
+			msgs = append(msgs, chatMessage{Role: "user", Content: "."})
+		}
 	} else {
 		msgs = []chatMessage{
 			{Role: "system", Content: "Tether warm cache keepalive."},
 			{Role: "user", Content: "ping"},
 		}
 	}
+	warmTools := append([]openAITool(nil), r.frozenTools...)
 	r.mu.RUnlock()
 
 	if agentType != "main" {
@@ -2288,7 +2349,7 @@ func (r *Runner) WarmCache(ctx context.Context) (bool, error) {
 	r.warmCacheMu.Unlock()
 
 	msgs = SanitizeMessages(msgs, SanitizeOptions{TargetProvider: warmSnap.provider, TargetModel: warmSnap.model})
-	targetURL, payload := r.prepareChatPayload(warmSnap, msgs, nil, 1, false)
+	targetURL, payload := r.prepareChatPayload(warmSnap, msgs, warmTools, 1, false)
 	resp, err := r.doPostJSON(ctx, warmSnap, targetURL, payload, false)
 	if err != nil {
 		return false, err

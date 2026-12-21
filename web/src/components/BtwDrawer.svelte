@@ -10,6 +10,7 @@
 
   let question = $state('');
   let pinTopics = $state<Record<string, string>>({});
+  let pinSummaries = $state<Record<string, string>>({});
   let busyEntryId = $state<string | null>(null);
   let mentionQuery = $state<string | null>(null);
   let mentionIdx = $state(0);
@@ -17,6 +18,22 @@
 
   function topicFor(id: string): string {
     return pinTopics[id] ?? 'architecture';
+  }
+
+  function defaultDecisionSummary(answer: string): string {
+    const clean = answer
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/[`*_#>\[\]()]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (clean.length <= 160) return clean;
+    const cut = clean.slice(0, 157);
+    const space = cut.lastIndexOf(' ');
+    return (space > 80 ? cut.slice(0, space) : cut) + '…';
+  }
+
+  function summaryFor(id: string, answer: string): string {
+    return pinSummaries[id] ?? defaultDecisionSummary(answer);
   }
 
   async function handlePromote(id: string, q: string, a: string) {
@@ -33,7 +50,8 @@
     if (busyEntryId !== null) return;
     busyEntryId = id;
     try {
-      await app.pinBtw(topicFor(id), a, q);
+      const summary = summaryFor(id, a).trim() || defaultDecisionSummary(a);
+      await app.pinBtw(topicFor(id), summary, q);
     } finally {
       busyEntryId = null;
     }
@@ -145,6 +163,16 @@
                   }}
                   placeholder="Topic"
                 />
+                <input
+                  class="input summary-in"
+                  type="text"
+                  aria-label="Decision summary"
+                  value={summaryFor(entry.id, entry.answer)}
+                  oninput={(e) => {
+                    pinSummaries = { ...pinSummaries, [entry.id]: (e.currentTarget as HTMLInputElement).value };
+                  }}
+                  placeholder="Concise decision note…"
+                />
                 <button
                   type="button"
                   class="btn btn-sm btn-warn"
@@ -170,13 +198,13 @@
         />
       {/if}
       <div class="btw-input-row">
-        <input
-          class="input"
-          type="text"
+        <textarea
+          class="textarea btw-textarea"
+          rows={2}
           aria-label="Ask side question"
-          placeholder="Ask /btw (supports @file)…"
+          placeholder="Ask /btw (supports @file, Shift+Enter for newline)…"
           bind:value={question}
-          oninput={(e) => updateMention((e.currentTarget as HTMLInputElement).value)}
+          oninput={(e) => updateMention((e.currentTarget as HTMLTextAreaElement).value)}
           onkeydown={(e) => {
             if (e.key === 'Escape') {
               e.preventDefault();
@@ -192,16 +220,23 @@
               if (e.key === 'ArrowDown') {
                 e.preventDefault();
                 mentionIdx = (mentionIdx + 1) % fileMatches.length;
+                return;
               } else if (e.key === 'ArrowUp') {
                 e.preventDefault();
                 mentionIdx = (mentionIdx - 1 + fileMatches.length) % fileMatches.length;
-              } else if (e.key === 'Tab') {
+                return;
+              } else if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
                 e.preventDefault();
                 insertMention(fileMatches[mentionIdx].rel_path);
+                return;
               }
             }
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              void submit(e);
+            }
           }}
-        />
+        ></textarea>
         <button class="btn btn-warn" type="submit" disabled={app.btwBusy || !question.trim()}>
           {app.btwBusy ? 'Asking…' : 'Ask'}
         </button>
@@ -296,9 +331,24 @@
   }
 
   .topic-in {
-    width: 100px;
+    width: 96px;
     padding: 3px 6px;
     font-size: 12px;
+  }
+
+  .summary-in {
+    flex: 1 1 160px;
+    min-width: 120px;
+    padding: 3px 6px;
+    font-size: 12px;
+  }
+
+  .btw-textarea {
+    resize: vertical;
+    min-height: 44px;
+    max-height: 110px;
+    padding: 6px 8px;
+    font-size: 12.5px;
   }
 
   .btw-form {

@@ -193,6 +193,54 @@ func init() {
 			},
 		},
 		{
+			Name: "usage",
+			Help: "show token anatomy, read-dedup savings, top tools, and hot files",
+			Handler: func(r *Runner, _ []string) bool {
+				fmt.Fprintln(r.cfg.Out, r.UsageObservatorySummary())
+				return false
+			},
+		},
+		{
+			Name: "inspect",
+			Args: "[db]",
+			Help: "inspect SQLite session.db, telemetry.db, and cache.db v2 index stats",
+			Handler: func(r *Runner, _ []string) bool {
+				fmt.Fprintln(r.cfg.Out, r.InspectDBSummary())
+				return false
+			},
+		},
+		{
+			Name: "mcp",
+			Args: "[resync]",
+			Help: "show active MCP status or resync MCP servers without clearing history",
+			Handler: func(r *Runner, args []string) bool {
+				sub := ""
+				if len(args) > 0 {
+					sub = strings.ToLower(strings.TrimSpace(args[0]))
+				}
+				switch sub {
+				case "", "status", "list":
+					rep := r.MCPStatusSnapshot()
+					fmt.Fprintln(r.cfg.Out, formatMCPStatusNotice(rep))
+				case "resync", "sync", "reload":
+					rep, err := r.ResyncMCP(r.sideChatCtx())
+					if err != nil {
+						fmt.Fprintf(r.cfg.Out, "✖ [mcp] resync failed: %v\n", err)
+						return false
+					}
+					if rep.Changed || len(rep.LoadErrors) > 0 {
+						if notice := formatMCPStatusNotice(rep); notice != "" {
+							r.QueueTailNotice(notice)
+						}
+					}
+					fmt.Fprintf(r.cfg.Out, "✓ %s\n", formatMCPStatusNotice(rep))
+				default:
+					fmt.Fprintln(r.cfg.Out, "Usage: /mcp [status|resync]")
+				}
+				return false
+			},
+		},
+		{
 			Name: "compact",
 			Help: "condense older conversation history into a 5-slot episodic summary",
 			Handler: func(r *Runner, _ []string) bool {

@@ -801,7 +801,7 @@ test.describe('Tether Web UI End-to-End (Firefox)', () => {
       await expect(page.getByText('Agent is working')).toHaveCount(0);
       await expect(page.getByText('LIVE_ACTIVITY_FINISHED_OK')).toBeVisible({ timeout: 15_000 });
 
-      // 2. Repeating loop triggers non-blocking yellow Paused card (not hard Error) + one-click Lanjutkan
+      // 2. Repeating loop triggers non-blocking yellow Paused card (not hard Error) + one-click Continue
       await composer.fill('STUCK_PAUSE_FLOW');
       await page.getByRole('button', { name: 'Send', exact: true }).click();
       const pausedCard = page.locator('.msg-paused');
@@ -812,8 +812,8 @@ test.describe('Tether Web UI End-to-End (Firefox)', () => {
       await expect(page.locator('.msg-err')).toHaveCount(0);
       await assertNoAxeViolations(page, 'Paused Loop Recovery Card (Mocha)');
 
-      // 3. Clicking "Lanjutkan" delivers corrective tail notice and recovers cleanly
-      await pausedCard.getByRole('button', { name: 'Lanjutkan', exact: true }).click();
+      // 3. Clicking "Continue" delivers corrective tail notice and recovers cleanly
+      await pausedCard.getByRole('button', { name: 'Continue', exact: true }).click();
       await expect(page.getByText('STUCK_RECOVERED_OK')).toBeVisible({ timeout: 15_000 });
 
       guards.assertClean();
@@ -894,6 +894,30 @@ test.describe('Tether Web UI End-to-End (Firefox)', () => {
       await expect(page.getByText(/background process step\(s\) hidden/)).toBeVisible();
       await procGroup.getByRole('button', { name: 'Detailed', exact: true }).click();
       await expect(page.locator('.tool-group[open]')).toHaveCount(1);
+
+      // 4. Topbar Telemetry Summary Popover -> Open Full Observatory (Usage tab) + Reindex + Mobile overlay check
+      await page.getByRole('button', { name: /ctx/i }).click();
+      await expect(page.getByText('Context & Cache Summary')).toBeVisible();
+      await page.getByRole('button', { name: 'Open Full Observatory', exact: true }).click();
+
+      const usageDrawer = page.getByRole('complementary', { name: 'Workspace Panel' });
+      await expect(usageDrawer).toBeVisible();
+      await expect(usageDrawer.getByText('Context Anatomy (Last Prompt)')).toBeVisible({ timeout: 5_000 });
+      await expect(usageDrawer.getByText('Read Cache Saved')).toBeVisible();
+      await expect(usageDrawer.getByText(/SQLite & Cache/)).toBeVisible();
+      await usageDrawer.getByRole('button', { name: 'Reindex', exact: true }).click();
+      await expect(page.getByText(/Reindexed RepoMap/)).toBeVisible({ timeout: 10_000 });
+
+      await assertNoAxeViolations(page, 'Usage Process Observatory (Mocha)');
+
+      await page.setViewportSize({ width: 375, height: 812 });
+      const mobileOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      expect(mobileOverflow, 'Horizontal overflow at 375x812 with Usage Observatory overlay').toBeLessThanOrEqual(0);
+      await page.setViewportSize({ width: 1280, height: 800 });
+
+      // 5. Verify /usage slash command appears in composer "/" autocomplete
+      await composer.fill('/us');
+      await expect(page.getByRole('listbox', { name: 'Slash commands' })).toContainText('/usage');
 
       await assertNoAxeViolations(page, 'Chat Architecture v2 (Mocha)');
 

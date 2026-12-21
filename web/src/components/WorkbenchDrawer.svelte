@@ -12,6 +12,7 @@
     { id: 'files', label: 'Files' },
     { id: 'diffs', label: 'Changes' },
     { id: 'planner', label: 'Plan' },
+    { id: 'usage', label: 'Usage' },
     { id: 'terminal', label: 'Terminal' },
     { id: 'preview', label: 'Preview' },
   ];
@@ -20,13 +21,7 @@
     app.todosPendingTotal || app.todos.filter((t) => t.Status !== 'completed').length
   );
 
-  let visibleTabs = $derived.by(() => {
-    const base = [...baseTabs];
-    if (app.workbenchTab === 'usage' && !base.some((t) => t.id === 'usage')) {
-      base.push({ id: 'usage', label: 'Usage' });
-    }
-    return base;
-  });
+  let visibleTabs = $derived(baseTabs);
 
   let effectiveTab = $derived.by<WorkbenchTab>(() =>
     app.workbenchTab === 'todos' ? 'planner' : app.workbenchTab

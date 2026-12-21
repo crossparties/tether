@@ -582,6 +582,9 @@ func buildTUIBridge(runner *harness.Runner, engine *core.Engine) *tui.AgentBridg
 		Undo:           runner.UndoTurn,
 		StatusSummary:  runner.StatusSummary,
 		TokensSummary:  runner.TokensSummary,
+		UsageSummary:   runner.UsageObservatorySummary,
+		InspectDB:      runner.InspectDBSummary,
+		TelemetryBadge: runner.TelemetryBadge,
 		Compact: func(ctx context.Context) (string, error) {
 			res, err := runner.CondenseHistory(ctx, true)
 			if err != nil {

@@ -61,7 +61,7 @@ func TestMCPServer_Lifecycle(t *testing.T) {
 		t.Errorf("expected server name 'tether', got %q", initResult.ServerInfo.Name)
 	}
 
-	// 2. Check streamlined 10-tool schema
+	// 2. Check streamlined 12-tool schema
 	var toolsResp Response
 	if err := json.Unmarshal([]byte(lines[1]), &toolsResp); err != nil {
 		t.Fatalf("unmarshal tools response: %v", err)
@@ -71,12 +71,12 @@ func TestMCPServer_Lifecycle(t *testing.T) {
 		Tools []Tool `json:"tools"`
 	}
 	_ = json.Unmarshal(toolsData, &toolsList)
-	if len(toolsList.Tools) != 10 {
-		t.Fatalf("expected exactly 10 focused core tools, got %d", len(toolsList.Tools))
+	if len(toolsList.Tools) != 12 {
+		t.Fatalf("expected exactly 12 focused core tools, got %d", len(toolsList.Tools))
 	}
 	wantTools := map[string]bool{
 		"read_file": true, "write_file": true, "edit_file": true,
-		"glob": true, "grep": true, "run_command": true,
+		"glob": true, "grep": true, "code_lookup": true, "file_outline": true, "run_command": true,
 		"kb_search": true, "todo_manage": true, "mode_set": true, "decision_add": true,
 	}
 	for _, tool := range toolsList.Tools {
@@ -327,6 +327,128 @@ func TestAutoVerifyMultiStack(t *testing.T) {
 		}
 		if _, cacheErr := os.Stat(filepath.Join(e.Workspace, "__pycache__")); !os.IsNotExist(cacheErr) {
 			t.Fatalf("autoVerify should not pollute workspace with __pycache__")
+		}
+	}
+}
+
+func TestMCPServer_BoundedGrepAndReadFileOutline(t *testing.T) {
+	e := newTestEngine(t)
+
+	// 1. Create a file with an ultra-long single line (1000 chars) + many matching lines for grep cap.
+	var longBuf strings.Builder
+	for i := 0; i < 60; i++ {
+		longBuf.WriteString("MATCH_TOKEN_")
+		longBuf.WriteString(strings.Repeat("x", 400))
+		longBuf.WriteString("\n")
+	}
+	if err := os.WriteFile(filepath.Join(e.Workspace, "noisy.txt"), []byte(longBuf.String()), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Create a large Go file (> 16 KB) with functions near top and bottom so outline catches symbols beyond 12 KB.
+	var bigGo strings.Builder
+	bigGo.WriteString("package demo\n\n")
+	bigGo.WriteString("func TopFunction() int { return 1 }\n\n")
+	for i := 0; i < 320; i++ {
+		bigGo.WriteString("// padding comment line to push file size comfortably over sixteen kilobytes\n")
+	}
+	bigGo.WriteString("\ntype BottomStruct struct {\n\tID string\n}\n\n")
+	bigGo.WriteString("func BottomFunction(s BottomStruct) string { return s.ID }\n")
+	if err := os.WriteFile(filepath.Join(e.Workspace, "big.go"), []byte(bigGo.String()), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Create a medium file (<= 16 KB) that should be returned completely without truncation.
+	smallGo := "package demo\n\nfunc SmallHelper() bool { return true }\n"
+	if err := os.WriteFile(filepath.Join(e.Workspace, "small.go"), []byte(smallGo), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	server := NewServer(e)
+
+	// Bounded grep: clips long lines and caps total bytes around 10 KB.
+	grepOut, isErr := server.CallTool("grep", json.RawMessage(`{"pattern":"MATCH_TOKEN_"}`))
+	if isErr {
+		t.Fatalf("grep failed: %s", grepOut)
+	}
+	if len(grepOut) > 12*1024 {
+		t.Fatalf("expected bounded grep output <= 12 KB, got %d bytes", len(grepOut))
+	}
+	if !strings.Contains(grepOut, "…") || strings.Contains(grepOut, strings.Repeat("x", 300)) {
+		t.Fatalf("expected ultra-long grep line to be clipped with ellipsis, got:\n%s", grepOut[:min(300, len(grepOut))])
+	}
+
+	// Small file <= 16 KB returned in full.
+	smallOut, isErr := server.CallTool("read_file", json.RawMessage(`{"path":"small.go"}`))
+	if isErr || !strings.Contains(smallOut, "SmallHelper") || strings.Contains(smallOut, "truncated") {
+		t.Fatalf("expected <=16KB file returned in full, got isErr=%v out=%q", isErr, smallOut)
+	}
+
+	// Large file > 16 KB without range -> truncated to ~12 KB + auto-appended File Outline containing BottomFunction!
+	bigOut, isErr := server.CallTool("read_file", json.RawMessage(`{"path":"big.go"}`))
+	if isErr {
+		t.Fatalf("read_file big.go failed: %s", bigOut)
+	}
+	if !strings.Contains(bigOut, "file >16KB") || !strings.Contains(bigOut, "~12KB") {
+		t.Fatalf("expected >16KB un-ranged read_file truncation notice, got tail:\n%s", bigOut[max(0, len(bigOut)-600):])
+	}
+	if !strings.Contains(bigOut, "Symbol Outline") || !strings.Contains(bigOut, "BottomFunction") || !strings.Contains(bigOut, "BottomStruct") {
+		t.Fatalf("expected auto-appended Symbol Outline to expose symbols beyond 12KB, got tail:\n%s", bigOut[max(0, len(bigOut)-800):])
+	}
+
+	// Explicit start_line/end_line reads directly past 12 KB without truncation.
+	rangedOut, isErr := server.CallTool("read_file", json.RawMessage(`{"path":"big.go","start_line":320,"end_line":340}`))
+	if isErr || !strings.Contains(rangedOut, "BottomFunction") || strings.Contains(rangedOut, "file >16KB") {
+		t.Fatalf("expected explicit line range to return target lines cleanly, got isErr=%v out=%q", isErr, rangedOut)
+	}
+}
+
+func TestMCPServer_CodeLookupAndFileOutlineSecurity(t *testing.T) {
+	e := newTestEngine(t)
+
+	if err := os.WriteFile(filepath.Join(e.Workspace, "service.go"), []byte("package app\n\ntype OrderRouter struct{}\nfunc (r *OrderRouter) DispatchOrder(id string) error { return nil }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(e.Workspace, ".env"), []byte("SECRET_TOKEN=nope\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(e.Workspace, "ignored.go"), []byte("package app\nfunc SecretIgnoredFunc() {}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(e.Workspace, ".tether", "ignore"), []byte("ignored.go\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "escape.go")
+	_ = os.WriteFile(outside, []byte("package evil\nfunc EscapedSymbol() {}\n"), 0644)
+	_ = os.Symlink(outside, filepath.Join(e.Workspace, "escape_link.go"))
+
+	server := NewServer(e)
+
+	// 1. code_lookup finds DispatchOrder in service.go
+	lookupOut, isErr := server.CallTool("code_lookup", json.RawMessage(`{"query":"DispatchOrder"}`))
+	if isErr || !strings.Contains(lookupOut, "service.go:4") || !strings.Contains(lookupOut, "DispatchOrder") {
+		t.Fatalf("code_lookup failed: isErr=%v out=%q", isErr, lookupOut)
+	}
+
+	// 2. code_lookup NEVER leaks ignored.go or symlink escape
+	if out, isErr := server.CallTool("code_lookup", json.RawMessage(`{"query":"SecretIgnoredFunc"}`)); isErr || strings.Contains(out, "SecretIgnoredFunc") {
+		t.Fatalf("code_lookup leaked ignored symbol: isErr=%v out=%q", isErr, out)
+	}
+	if out, isErr := server.CallTool("code_lookup", json.RawMessage(`{"query":"EscapedSymbol"}`)); isErr || strings.Contains(out, "EscapedSymbol") {
+		t.Fatalf("code_lookup leaked symlink escape symbol: isErr=%v out=%q", isErr, out)
+	}
+
+	// 3. file_outline returns compact symbol outline for authorized file
+	outlineOut, isErr := server.CallTool("file_outline", json.RawMessage(`{"path":"service.go"}`))
+	if isErr || !strings.Contains(outlineOut, "OrderRouter") || !strings.Contains(outlineOut, "DispatchOrder") {
+		t.Fatalf("file_outline failed: isErr=%v out=%q", isErr, outlineOut)
+	}
+
+	// 4. file_outline blocks .env, ignored.go, traversal, and symlink escape!
+	for _, blocked := range []string{".env", "ignored.go", "../etc/passwd", "escape_link.go"} {
+		args, _ := json.Marshal(map[string]string{"path": blocked})
+		if out, isErr := server.CallTool("file_outline", args); !isErr {
+			t.Fatalf("expected file_outline(%q) to be blocked, got out=%q", blocked, out)
 		}
 	}
 }

@@ -15,8 +15,11 @@ export const SLASH_COMMANDS: ReadonlyArray<SlashCommandOption> = [
   { cmd: '/compact', desc: 'Summarize older turns to free context space' },
   { cmd: '/files', desc: 'Open Workspace Files panel' },
   { cmd: '/changes', desc: 'Open Diff & Undo panel' },
+  { cmd: '/usage', desc: 'Open Usage & Process Observatory' },
+  { cmd: '/inspect db', desc: 'Inspect SQLite session, telemetry & cache v2 stats' },
   { cmd: '/terminal', desc: 'Open interactive Terminal' },
   { cmd: '/approvals', desc: 'Open Approval & Crew Hub' },
+  { cmd: '/skills', desc: 'Open Agent Skills Editor' },
   { cmd: '/settings', desc: 'Open Settings & API Keys' },
 ];
 

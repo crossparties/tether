@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -788,5 +789,92 @@ func TestCredentialsCorruptFailSafeAndSecretMaskAndEmptyClear(t *testing.T) {
 	gotAfter, _ := os.ReadFile(reg.CredentialsPath())
 	if string(gotAfter) != corrupt {
 		t.Fatalf("corrupt credentials.json was overwritten! got %q", string(gotAfter))
+	}
+}
+
+func TestClientManagerSyncEnabledToolsIncremental(t *testing.T) {
+	ws := t.TempDir()
+	cfgDir := t.TempDir()
+	homeDir := t.TempDir()
+	serenaLog := filepath.Join(t.TempDir(), "serena.spawn")
+	idleLog := filepath.Join(t.TempDir(), "idle.spawn")
+
+	reg := NewClientRegistryWithDirs(ws, cfgDir, homeDir)
+	if _, err := reg.AddServer(helperStdioConfig("serena", ScopeProject, PresetLazyReadOnly, true, map[string]string{
+		"HELPER_SPAWN_LOG": serenaLog,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.AddServer(helperStdioConfig("idle", ScopeProject, PresetFull, false, map[string]string{
+		"HELPER_SPAWN_LOG": idleLog,
+	})); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewClientManagerFromRegistry(reg)
+	defer mgr.Close()
+
+	// 1. Initial sync connects only serena; idle stays unspawned.
+	res1, err := mgr.SyncEnabledTools(context.Background())
+	if err != nil {
+		t.Fatalf("initial SyncEnabledTools: %v", err)
+	}
+	if len(res1.ConnectedNew) != 1 || res1.ConnectedNew[0] != "serena" {
+		t.Fatalf("expected ConnectedNew=[serena], got %v", res1.ConnectedNew)
+	}
+	if len(res1.DisabledServers) != 1 || res1.DisabledServers[0] != "idle" {
+		t.Fatalf("expected DisabledServers=[idle], got %v", res1.DisabledServers)
+	}
+	if _, err := os.Stat(idleLog); !os.IsNotExist(err) {
+		t.Fatalf("disabled server 'idle' must not spawn during initial sync")
+	}
+
+	// Remove serena spawn marker to verify subsequent syncs reuse the live connection.
+	_ = os.Remove(serenaLog)
+
+	// 2. Second sync with no config changes performs zero new handshakes.
+	res2, err := mgr.SyncEnabledTools(context.Background())
+	if err != nil {
+		t.Fatalf("no-op SyncEnabledTools: %v", err)
+	}
+	if len(res2.ConnectedNew) != 0 || len(res2.Disconnected) != 0 {
+		t.Fatalf("expected no connection churn on unchanged sync, got new=%v disc=%v", res2.ConnectedNew, res2.Disconnected)
+	}
+	if _, err := os.Stat(serenaLog); !os.IsNotExist(err) {
+		t.Fatalf("existing live serena server was unexpectedly respawned!")
+	}
+
+	// 3. Enable idle -> sync handshakes ONLY idle and keeps serena alive.
+	if _, err := reg.SetServerEnabled("idle", true); err != nil {
+		t.Fatal(err)
+	}
+	res3, err := mgr.SyncEnabledTools(context.Background())
+	if err != nil {
+		t.Fatalf("incremental SyncEnabledTools after enabling idle: %v", err)
+	}
+	if len(res3.ConnectedNew) != 1 || res3.ConnectedNew[0] != "idle" {
+		t.Fatalf("expected ConnectedNew=[idle], got %v", res3.ConnectedNew)
+	}
+	if _, err := os.Stat(serenaLog); !os.IsNotExist(err) {
+		t.Fatalf("serena was respawned while adding idle!")
+	}
+	if _, err := os.Stat(idleLog); err != nil {
+		t.Fatalf("newly enabled idle was not spawned: %v", err)
+	}
+
+	// 4. Disable serena -> sync disconnects serena and keeps idle connected.
+	if _, err := reg.SetServerEnabled("serena", false); err != nil {
+		t.Fatal(err)
+	}
+	res4, err := mgr.SyncEnabledTools(context.Background())
+	if err != nil {
+		t.Fatalf("SyncEnabledTools after disabling serena: %v", err)
+	}
+	if len(res4.Disconnected) != 1 || res4.Disconnected[0] != "serena" {
+		t.Fatalf("expected Disconnected=[serena], got %v", res4.Disconnected)
+	}
+	active := mgr.ActiveConnections()
+	if len(active) != 1 || active[0] != "idle" {
+		t.Fatalf("expected ActiveConnections=[idle], got %v", active)
 	}
 }

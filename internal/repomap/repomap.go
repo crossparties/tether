@@ -93,6 +93,9 @@ func EstimateTokens(s string) int {
 // Refresh scans authorized source files, reuses .tether/cache.db entries whose
 // mtime_ns matches disk, parses only changed/new files, and purges stale/ignored rows.
 func (b *Builder) Refresh() (RefreshStats, error) {
+	if b.cacheDB != nil {
+		return b.refreshNormalized()
+	}
 	_, stats, err := b.loadAndRefresh()
 	return stats, err
 }
@@ -108,6 +111,9 @@ func (b *Builder) BuildBaseline(tokenBudget int) string {
 func (b *Builder) BuildBaselineDetailed(tokenBudget int) (string, map[string]bool) {
 	if tokenBudget <= 0 {
 		tokenBudget = DefaultBaselineTokens
+	}
+	if b.cacheDB != nil {
+		return b.buildBaselineSQL(tokenBudget)
 	}
 	files, _, err := b.loadAndRefresh()
 	if err != nil || len(files) == 0 {
@@ -156,6 +162,9 @@ func (b *Builder) BuildDelta(focusFiles []string, excludeBaseline map[string]boo
 	}
 	if len(focusFiles) == 0 {
 		return ""
+	}
+	if b.cacheDB != nil {
+		return b.buildDeltaSQL(focusFiles, excludeBaseline, tokenBudget)
 	}
 	files, _, err := b.loadAndRefresh()
 	if err != nil || len(files) == 0 {
@@ -508,9 +517,16 @@ func rankFiles(files []cachedFile) []rankedFile {
 
 	inRefs := make(map[string]int, len(files))
 	for _, f := range files {
+		if isTestFile(f.RelPath) {
+			continue
+		}
 		seenTargets := make(map[string]bool)
 		for _, ref := range f.Refs {
-			for target := range defFiles[ref] {
+			targets := defFiles[ref]
+			if len(ref) <= 3 || len(targets) > 5 {
+				continue
+			}
+			for target := range targets {
 				if target != f.RelPath && !seenTargets[target] {
 					seenTargets[target] = true
 					inRefs[target]++
@@ -524,12 +540,18 @@ func rankFiles(files []cachedFile) []rankedFile {
 		if len(f.Tags) == 0 {
 			continue
 		}
-		score := inRefs[f.RelPath]*20 + len(f.Tags)*2
-		if !isTestFile(f.RelPath) {
-			score += 30
+		tagBonus := len(f.Tags)
+		if tagBonus > 40 {
+			tagBonus = 40
 		}
-		if isEntrypointFile(f.RelPath) {
-			score += 25
+		score := inRefs[f.RelPath]*20 + tagBonus*2
+		if isTestFile(f.RelPath) {
+			score -= 500
+		} else {
+			score += 100
+			if isEntrypointFile(f.RelPath) {
+				score += 40
+			}
 		}
 		ranked = append(ranked, rankedFile{file: f, score: score})
 	}
