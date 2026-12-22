@@ -1,14 +1,24 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { apiFetch } from '../../lib/api';
+  import {
+    buildOffsetQuery,
+    emptyOffsetMeta,
+    mergeUniqueByKey,
+    refreshWindowLimit,
+    type OffsetPageMeta,
+  } from '../../lib/pagination';
   import { app } from '../../lib/store.svelte';
   import type { ExternalMCPConfig, SerenaSuggestion, ServerTestResult } from '../../lib/types';
   import Icon from '../Icon.svelte';
   import EmptyState from '../ui/EmptyState.svelte';
+  import PaginationBar from '../ui/PaginationBar.svelte';
 
   const SECRET_MASK = '**********';
 
   let servers = $state<ExternalMCPConfig[]>([]);
+  let serversPage = $state<OffsetPageMeta>(emptyOffsetMeta(30));
+  let serversLoadingMore = $state(false);
   let activeConns = $state<string[]>([]);
   let loadErrors = $state<Record<string, string>>({});
   let serenaSug = $state<SerenaSuggestion | null>(null);
@@ -33,17 +43,42 @@
   let mcpErr = $state('');
 
   async function loadMCP() {
+    const limit = refreshWindowLimit(servers.length, 30, 200);
     const res = await apiFetch<{
       servers: ExternalMCPConfig[];
+      page?: OffsetPageMeta;
       active_connections?: string[];
       load_errors?: Record<string, string>;
       serena_suggestion?: SerenaSuggestion;
-    }>('/api/v1/mcp').catch(() => null);
+    }>(`/api/v1/mcp${buildOffsetQuery({ limit, offset: 0 })}`).catch(() => null);
     if (res) {
       servers = res.servers ?? [];
+      serversPage = res.page ?? { total: servers.length, limit, offset: 0, has_more: false };
       activeConns = res.active_connections ?? [];
       loadErrors = res.load_errors ?? {};
       serenaSug = res.serena_suggestion ?? null;
+    }
+  }
+
+  async function loadMoreServers() {
+    if (serversLoadingMore || !serversPage.has_more) return;
+    serversLoadingMore = true;
+    try {
+      const offset = servers.length;
+      const res = await apiFetch<{
+        servers: ExternalMCPConfig[];
+        page?: OffsetPageMeta;
+        active_connections?: string[];
+        load_errors?: Record<string, string>;
+      }>(`/api/v1/mcp${buildOffsetQuery({ limit: 30, offset })}`).catch(() => null);
+      if (res) {
+        servers = mergeUniqueByKey(servers, res.servers ?? [], (s) => `${s.scope ?? ''}:${s.name ?? ''}`);
+        serversPage = res.page ?? { total: servers.length, limit: 30, offset, has_more: false };
+        if (res.active_connections) activeConns = res.active_connections;
+        if (res.load_errors) loadErrors = res.load_errors;
+      }
+    } finally {
+      serversLoadingMore = false;
     }
   }
 
@@ -214,6 +249,29 @@
     }
   }
 
+  async function resyncSession(showToast = false) {
+    try {
+      const rep = await apiFetch<{ active_tools?: string[]; changed?: boolean }>('/api/v1/mcp/resync', {
+        method: 'POST',
+        body: '{}',
+      });
+      await loadMCP();
+      if (showToast) {
+        const count = rep.active_tools?.length ?? 0;
+        app.notify(
+          rep.changed
+            ? `Session MCP resynced (${count} active tool(s)).`
+            : `Session MCP up to date (${count} active tool(s)).`,
+          'success'
+        );
+      }
+    } catch (ex) {
+      if (showToast) {
+        mcpErr = ex instanceof Error ? ex.message : 'Failed to resync active session MCP.';
+      }
+    }
+  }
+
   async function saveMCP(enable: boolean) {
     mcpErr = '';
     const trimmed = formName.trim();
@@ -244,7 +302,11 @@
         });
       }
       resetMCPForm();
-      await loadMCP();
+      if (enable) {
+        await resyncSession(false);
+      } else {
+        await loadMCP();
+      }
       app.notify(enable ? `Saved & enabled MCP "${trimmed}".` : `Saved MCP draft "${trimmed}".`, 'success');
     } catch (ex) {
       mcpErr = ex instanceof Error ? ex.message : 'Failed to save MCP server.';
@@ -286,7 +348,7 @@
         method: 'POST',
         body: JSON.stringify({ enabled: !s.enabled }),
       });
-      await loadMCP();
+      await resyncSession(false);
     } catch (ex) {
       mcpErr = ex instanceof Error ? ex.message : 'Run Test Connection first before enabling.';
     } finally {
@@ -294,8 +356,15 @@
     }
   }
 
+  let confirmDeleteName = $state('');
+
   async function deleteServer(s: ExternalMCPConfig) {
     if (!s.name || mcpBusy) return;
+    if (confirmDeleteName !== s.name) {
+      confirmDeleteName = s.name;
+      return;
+    }
+    confirmDeleteName = '';
     mcpBusy = true;
     mcpErr = '';
     try {
@@ -305,7 +374,7 @@
       if (editingName === s.name) {
         resetMCPForm();
       }
-      await loadMCP();
+      await resyncSession(false);
     } catch (ex) {
       mcpErr = ex instanceof Error ? ex.message : 'Failed to delete MCP server';
     } finally {
@@ -344,6 +413,7 @@
       <h2>MCP Servers</h2>
       <p class="subtitle">Connect external Model Context Protocol tools. New servers default to read-only safe presets.</p>
     </div>
+    <button type="button" class="btn btn-sm" disabled={mcpBusy} onclick={() => resyncSession(true)}>Resync Session</button>
   </header>
 
   <div class="mcp-grid">
@@ -408,10 +478,18 @@
                   <button
                     type="button"
                     class="btn btn-sm btn-danger"
-                    aria-label="Delete {s.name}"
+                    disabled={mcpBusy}
+                    aria-label={confirmDeleteName === s.name ? `Confirm delete ${s.name}` : `Delete ${s.name}`}
                     onclick={() => deleteServer(s)}
+                    onblur={() => {
+                      if (confirmDeleteName === s.name) confirmDeleteName = '';
+                    }}
                   >
-                    <Icon name="close" size={12} />
+                    {#if confirmDeleteName === s.name}
+                      <span>Confirm?</span>
+                    {:else}
+                      <Icon name="close" size={12} />
+                    {/if}
                   </button>
                 </div>
               </div>
@@ -426,6 +504,14 @@
             </div>
           {/each}
         </div>
+        <PaginationBar
+          itemLabel="servers"
+          loaded={servers.length}
+          total={serversPage.total}
+          hasMore={serversPage.has_more}
+          loading={serversLoadingMore}
+          onload={loadMoreServers}
+        />
       {/if}
     </section>
 

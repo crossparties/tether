@@ -25,7 +25,7 @@
 <div class="gate">
   <form class="card gate-card" onsubmit={submit}>
     <div class="gate-title">
-      <span class="pill pill-main">TETHER v0.3.0</span>
+      <span class="pill pill-main">TETHER v0.4.0</span>
       <h2>Authenticate Local Session</h2>
     </div>
     <p class="gate-desc">

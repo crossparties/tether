@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,32 @@ import (
 
 	"github.com/crossparties/tether/internal/tui/views"
 )
+
+type resumablePauseError interface {
+	error
+	IsResumablePause() bool
+	PauseHint() string
+}
+
+func formatTurnErrorEntry(err error, elapsed time.Duration) StreamEntry {
+	var pe resumablePauseError
+	if errors.As(err, &pe) && pe.IsResumablePause() {
+		body := strings.Split(pe.Error(), "\n")
+		if hint := strings.TrimSpace(pe.PauseHint()); hint != "" {
+			body = append(body, hint)
+		}
+		return StreamEntry{
+			Kind:  StreamSystemNotice,
+			Title: fmt.Sprintf("⏸ Paused · %.1fs", elapsed.Seconds()),
+			Body:  body,
+		}
+	}
+	return StreamEntry{
+		Kind:  StreamSystemNotice,
+		Title: fmt.Sprintf("✖ Error · %.1fs", elapsed.Seconds()),
+		Body:  strings.Split(err.Error(), "\n"),
+	}
+}
 
 var brailleFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
@@ -143,11 +170,7 @@ func (m Model) Update(msg any) Model {
 					}
 				}
 				if ev.Err != nil {
-					m.Stream = append(m.Stream, StreamEntry{
-						Kind:  StreamSystemNotice,
-						Title: fmt.Sprintf("✖ Error · %.1fs", ev.Elapsed.Seconds()),
-						Body:  strings.Split(ev.Err.Error(), "\n"),
-					})
+					m.Stream = append(m.Stream, formatTurnErrorEntry(ev.Err, ev.Elapsed))
 				}
 				m.StreamScroll = 0
 				return m
@@ -162,11 +185,7 @@ func (m Model) Update(msg any) Model {
 			}
 		}
 		if ev.Err != nil {
-			m.Stream = append(m.Stream, StreamEntry{
-				Kind:  StreamSystemNotice,
-				Title: fmt.Sprintf("✖ Error · %.1fs", ev.Elapsed.Seconds()),
-				Body:  strings.Split(ev.Err.Error(), "\n"),
-			})
+			m.Stream = append(m.Stream, formatTurnErrorEntry(ev.Err, ev.Elapsed))
 		} else {
 			ans := strings.TrimSpace(ev.Answer)
 			if ans == "" {
@@ -1109,6 +1128,36 @@ func (m Model) submitInput() Model {
 		m.Stream = append(m.Stream, StreamEntry{
 			Kind:  StreamSystemNotice,
 			Title: "Token & cache metrics",
+			Body:  strings.Split(summary, "\n"),
+		})
+		return m
+	}
+
+	// Handle /usage
+	if raw == "/usage" {
+		summary := "No telemetry recorded yet."
+		if m.Bridge != nil && m.Bridge.UsageSummary != nil {
+			summary = m.Bridge.UsageSummary()
+		} else if m.Bridge != nil && m.Bridge.TokensSummary != nil {
+			summary = m.Bridge.TokensSummary()
+		}
+		m.Stream = append(m.Stream, StreamEntry{
+			Kind:  StreamSystemNotice,
+			Title: "Process & Token Observatory (/usage)",
+			Body:  strings.Split(summary, "\n"),
+		})
+		return m
+	}
+
+	// Handle /inspect [db]
+	if raw == "/inspect" || raw == "/inspect db" || strings.HasPrefix(raw, "/inspect ") {
+		summary := "Database observatory unavailable."
+		if m.Bridge != nil && m.Bridge.InspectDB != nil {
+			summary = m.Bridge.InspectDB()
+		}
+		m.Stream = append(m.Stream, StreamEntry{
+			Kind:  StreamSystemNotice,
+			Title: "SQLite Observatory (/inspect db)",
 			Body:  strings.Split(summary, "\n"),
 		})
 		return m

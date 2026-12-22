@@ -147,8 +147,8 @@ func TestKBIndexAndSearch(t *testing.T) {
 	if len(results) == 0 {
 		t.Fatal("SearchKB returned no results")
 	}
-	if results[0].FilePath != fpath {
-		t.Errorf("FilePath = %q, want %q", results[0].FilePath, fpath)
+	if results[0].FilePath != "notes.txt" {
+		t.Errorf("FilePath = %q, want canonical relative path %q", results[0].FilePath, "notes.txt")
 	}
 }
 
@@ -783,5 +783,41 @@ func TestDetectProjectSettingsMultiStackAndReconcileKB(t *testing.T) {
 	pubHits, err := e.SearchKB("public_keyword", 5)
 	if err != nil || len(pubHits) != 1 {
 		t.Fatalf("expected README.md to stay searchable, got %+v (err=%v)", pubHits, err)
+	}
+}
+
+func TestEngineCloseTruncatesWALFiles(t *testing.T) {
+	ws := t.TempDir()
+	e, err := NewEngine(ws)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	if _, err := e.AppendThreadEvent(ConversationEvent{
+		ThreadID:    e.SessionID,
+		TurnID:      "turn-wal-1",
+		Role:        "user",
+		PayloadJSON: `{"role":"user","content":"hello wal"}`,
+	}); err != nil {
+		t.Fatalf("AppendThreadEvent: %v", err)
+	}
+	if err := e.RecordStepToolTrace(StepToolTrace{
+		ThreadID:    e.SessionID,
+		TurnID:      "turn-wal-1",
+		Step:        1,
+		EventSeq:    1,
+		ToolName:    "read_file",
+		OutputBytes: 42,
+	}); err != nil {
+		t.Fatalf("RecordStepToolTrace: %v", err)
+	}
+	if err := e.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	tetherDir := filepath.Join(ws, ".tether")
+	for _, walName := range []string{"session.db-wal", "telemetry.db-wal", "cache.db-wal"} {
+		if fi, err := os.Stat(filepath.Join(tetherDir, walName)); err == nil && fi.Size() != 0 {
+			t.Fatalf("expected %s to be truncated on Close(), got %d bytes", walName, fi.Size())
+		}
 	}
 }

@@ -5,6 +5,7 @@
   import CodeEditor from '../CodeEditor.svelte';
   import Icon from '../Icon.svelte';
   import EmptyState from '../ui/EmptyState.svelte';
+  import PaginationBar from '../ui/PaginationBar.svelte';
   import SegmentedTabs from '../ui/SegmentedTabs.svelte';
 
   let searchQ = $state('');
@@ -43,6 +44,22 @@
       ignoreErr = ex instanceof Error ? ex.message : 'Failed to load .tether/ignore';
     }
   }
+
+  let searchTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastSyncedSearch = '';
+
+  $effect(() => {
+    const q = searchQ.trim();
+    if (q === lastSyncedSearch) return;
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      lastSyncedSearch = q;
+      void app.refreshMounts(q);
+    }, 180);
+    return () => {
+      if (searchTimer) clearTimeout(searchTimer);
+    };
+  });
 
   $effect(() => {
     app.mountsVersion;
@@ -407,16 +424,22 @@
 
       <SegmentedTabs
         items={[
-          { id: 'mounted', label: 'Mounted', badge: app.mounts?.files?.length ?? 0 },
-          { id: 'unmounted', label: 'Hidden', badge: app.mounts?.unmounted_files?.length ?? 0, tip: 'Workspace files hidden from AI until granted access' },
+          { id: 'mounted', label: 'Mounted', badge: app.mountsFilesPage.total || (app.mounts?.files?.length ?? 0) },
+          { id: 'unmounted', label: 'Hidden', badge: app.mountsHiddenPage.total || (app.mounts?.unmounted_files?.length ?? 0), tip: 'Workspace files hidden from AI until granted access' },
           { id: 'ignore', label: '.tether/ignore' },
         ]}
         value={app.filesSubView}
         ariaLabel="File views"
         compact={true}
         onchange={(id) => {
-          app.filesSubView = id as 'mounted' | 'unmounted' | 'ignore';
-          if (id === 'ignore') loadIgnore();
+          const next = id as 'mounted' | 'unmounted' | 'ignore';
+          if (app.filesSubView === 'ignore' && next !== 'ignore' && ignoreDirty) {
+            if (!window.confirm('You have unsaved .tether/ignore changes. Leave without saving?')) {
+              return;
+            }
+          }
+          app.filesSubView = next;
+          if (next === 'ignore' && !ignoreDirty) loadIgnore();
         }}
       />
     </div>
@@ -443,7 +466,10 @@
               <button type="button" class="btn btn-sm btn-crew" onclick={runSimulate} disabled={simBusy}>
                 {simBusy ? 'Testing…' : 'Test Impact'}
               </button>
-              <button type="button" class="btn btn-sm btn-primary" onclick={saveIgnore} disabled={savingIgnore}>
+              {#if ignoreDirty}
+                <span class="pill pill-warn">Unsaved</span>
+              {/if}
+              <button type="button" class="btn btn-sm btn-primary" onclick={saveIgnore} disabled={savingIgnore || !ignoreDirty}>
                 {savingIgnore ? 'Saving…' : 'Save Rules'}
               </button>
             </div>
@@ -558,12 +584,26 @@
               </div>
             {/each}
           </div>
+          <PaginationBar
+            itemLabel="hidden files"
+            loaded={app.mounts?.unmounted_files?.length ?? 0}
+            total={app.mountsHiddenPage.total}
+            hasMore={app.mountsHiddenPage.has_more}
+            loading={app.mountsLoadingMore}
+            onload={() => app.loadMoreHiddenFiles()}
+          />
         {/if}
       </div>
     {:else}
       <!-- Folder tree (IDE-style) -->
       <div class="ft-tree-bar">
-        <span class="num muted">{visibleFiles.length} files</span>
+        <span class="num muted">
+          {#if app.mountsFilesPage.has_more}
+            {visibleFiles.length} of {app.mountsFilesPage.total} files
+          {:else}
+            {visibleFiles.length} files
+          {/if}
+        </span>
         <div class="tree-btns">
           <button type="button" class="btn-link" onclick={expandAll}>Expand all</button>
           <span class="muted">·</span>
@@ -630,6 +670,14 @@
               </div>
             {/if}
           {/each}
+          <PaginationBar
+            itemLabel="files"
+            loaded={app.mounts?.files?.length ?? 0}
+            total={app.mountsFilesPage.total}
+            hasMore={app.mountsFilesPage.has_more}
+            loading={app.mountsLoadingMore}
+            onload={() => app.loadMoreMountedFiles()}
+          />
         {/if}
       </div>
     {/if}

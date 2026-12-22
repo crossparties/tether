@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { withWorkspaceQuery } from '../../lib/api';
   import { app } from '../../lib/store.svelte';
 
   let pathInput = $state('index.html');
@@ -15,7 +16,7 @@
   const iframeSrc = $derived.by(() => {
     const clean = activePath.trim().replace(/^\/+/, '') || 'index.html';
     const encoded = clean.split('/').map(encodeURIComponent).join('/');
-    return `/preview/${encoded}?_=${nonce}`;
+    return withWorkspaceQuery(`/preview/${encoded}?_=${nonce}`, app.workspaceId);
   });
 </script>
 

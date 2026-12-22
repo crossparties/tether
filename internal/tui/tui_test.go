@@ -926,3 +926,102 @@ func TestApprovalGateQueueScrollResetHeaderBadgeAndContextEscape(t *testing.T) {
 		}
 	}
 }
+
+type fakeResumablePauseErr struct {
+	msg  string
+	hint string
+}
+
+func (e *fakeResumablePauseErr) Error() string          { return e.msg }
+func (e *fakeResumablePauseErr) IsResumablePause() bool { return true }
+func (e *fakeResumablePauseErr) PauseHint() string      { return e.hint }
+
+func TestTUIRendersResumablePauseNoticeInsteadOfHardError(t *testing.T) {
+	ui.SetEnabled(false)
+	defer ui.ClearOverride()
+
+	m := NewModel(".")
+	m = m.Update(WindowSizeMsg{Width: 100, Height: 28})
+	m = m.Update(AgentTurnDoneMsg{
+		WorkerID: "main",
+		Err: &fakeResumablePauseErr{
+			msg:  "stuck_detection: paused after 3 identical repetitions of run_command",
+			hint: "Ketik 'continue' untuk melanjutkan dengan strategi berbeda.",
+		},
+		Elapsed: 1500 * time.Millisecond,
+	})
+	last := m.Stream[len(m.Stream)-1]
+	if !strings.Contains(last.Title, "⏸ Paused") {
+		t.Fatalf("expected ⏸ Paused notice title, got %q", last.Title)
+	}
+	body := strings.Join(last.Body, "\n")
+	if !strings.Contains(body, "stuck_detection") || !strings.Contains(body, "continue") {
+		t.Fatalf("expected paused notice body with diagnostic and hint, got %q", body)
+	}
+}
+
+func TestTUIObservatoryCommandsAndTelemetryBadge(t *testing.T) {
+	ui.SetEnabled(false)
+	defer ui.ClearOverride()
+
+	m := NewModel(".")
+	m.Bridge = &AgentBridge{
+		UsageSummary: func() string {
+			return "Context Anatomy (last call ~1.2k tok): sys=400 tools=500\nRead-Dedup Savings: ~800 tokens avoided"
+		},
+		InspectDB: func() string {
+			return "Tether SQLite Observatory\n  cache.db v2 : repo_files=12 · symbols=80"
+		},
+		TelemetryBadge: func() string {
+			return "ctx 12k/128k · 84% hit"
+		},
+	}
+	m = m.Update(WindowSizeMsg{Width: 100, Height: 24})
+
+	// 1. Telemetry badge renders cleanly in footer without overflowing width.
+	frame := m.View()
+	if !strings.Contains(frame, "ctx 12k/128k · 84% hit") {
+		t.Fatalf("expected TelemetryBadge in TUI footer, got:\n%s", frame)
+	}
+	for i, line := range strings.Split(frame, "\n") {
+		if ui.VisibleLen(line) > 100 {
+			t.Fatalf("line %d overflowed width 100 with TelemetryBadge: %q", i+1, line)
+		}
+	}
+
+	// 2. /usage command renders Process & Token Observatory output.
+	for _, r := range "/usage" {
+		m = m.Update(KeyMsg{Type: KeyRune, Rune: r})
+	}
+	m = m.Update(KeyMsg{Type: KeyEnter})
+	last := m.Stream[len(m.Stream)-1]
+	if !strings.Contains(last.Title, "/usage") || !strings.Contains(strings.Join(last.Body, "\n"), "Read-Dedup Savings") {
+		t.Fatalf("unexpected /usage stream entry: title=%q body=%v", last.Title, last.Body)
+	}
+
+	// 3. /inspect db command renders SQLite Observatory output.
+	for _, r := range "/inspect db" {
+		m = m.Update(KeyMsg{Type: KeyRune, Rune: r})
+	}
+	m = m.Update(KeyMsg{Type: KeyEnter})
+	last2 := m.Stream[len(m.Stream)-1]
+	if !strings.Contains(last2.Title, "/inspect db") || !strings.Contains(strings.Join(last2.Body, "\n"), "cache.db v2") {
+		t.Fatalf("unexpected /inspect db stream entry: title=%q body=%v", last2.Title, last2.Body)
+	}
+
+	// 4. Narrow terminal (44 cols) preserves safety mode ("code"/"plan") in footer while dropping long telemetry badge first.
+	m.Mode = "PLAN"
+	m.ModelName = "deepseek-reasoner-very-long-name"
+	m = m.Update(WindowSizeMsg{Width: 44, Height: 18})
+	narrowFrame := m.View()
+	narrowLines := strings.Split(narrowFrame, "\n")
+	footer := narrowLines[len(narrowLines)-1]
+	if !strings.Contains(footer, "plan") {
+		t.Fatalf("expected narrow TUI footer to preserve safety mode 'plan', got: %q", footer)
+	}
+	for i, line := range narrowLines {
+		if ui.VisibleLen(line) > 44 {
+			t.Fatalf("narrow line %d overflowed width 44: %q", i+1, line)
+		}
+	}
+}

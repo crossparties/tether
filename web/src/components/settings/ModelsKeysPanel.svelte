@@ -202,7 +202,14 @@
     }
   }
 
+  let confirmRemoveKeyId = $state('');
+
   async function removeKey(k: MaskedKeyView) {
+    if (confirmRemoveKeyId !== k.id) {
+      confirmRemoveKeyId = k.id;
+      return;
+    }
+    confirmRemoveKeyId = '';
     const remaining = keys
       .filter((x) => x.provider === k.provider && x.id !== k.id)
       .map((x) => ({
@@ -386,10 +393,17 @@
               <button
                 type="button"
                 class="btn btn-sm btn-danger"
-                aria-label="Remove {k.provider} key"
+                aria-label={confirmRemoveKeyId === k.id ? `Confirm remove ${k.provider} key` : `Remove ${k.provider} key`}
                 onclick={() => removeKey(k)}
+                onblur={() => {
+                  if (confirmRemoveKeyId === k.id) confirmRemoveKeyId = '';
+                }}
               >
-                <Icon name="close" size={12} />
+                {#if confirmRemoveKeyId === k.id}
+                  <span>Confirm?</span>
+                {:else}
+                  <Icon name="close" size={12} />
+                {/if}
               </button>
             </div>
           </div>

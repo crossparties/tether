@@ -4,7 +4,6 @@
   import Icon from './components/Icon.svelte';
   import ProviderModelFields from './components/shared/ProviderModelFields.svelte';
   import SegmentedTabs, { type TabItem } from './components/ui/SegmentedTabs.svelte';
-  import UsageTab from './components/workbench/UsageTab.svelte';
   import { apiFetch } from './lib/api';
   import { app } from './lib/store.svelte';
   import type { GovernanceMode } from './lib/types';
@@ -128,13 +127,22 @@
     }
   }
 
+  function handleWindowClick(e: MouseEvent) {
+    if (!app.modelPopoverOpen && !app.usagePopoverOpen) return;
+    if (e.target instanceof Element && e.target.closest('.pop-anchor')) return;
+    app.modelPopoverOpen = false;
+    app.usagePopoverOpen = false;
+  }
+
   onMount(() => {
     window.addEventListener('keydown', onGlobalKeydown);
+    window.addEventListener('click', handleWindowClick);
     app.init();
   });
 
   onDestroy(() => {
     window.removeEventListener('keydown', onGlobalKeydown);
+    window.removeEventListener('click', handleWindowClick);
     app.disconnectSSE();
   });
 
@@ -147,6 +155,20 @@
 
   const pressurePct = $derived(Math.round((app.tokens?.main?.context_pressure ?? 0) * 100));
   const cachePct = $derived(Math.round((app.tokens?.main?.cache_hit_ratio ?? 0) * 100));
+  const ctxWindow = $derived(app.telemetry?.context_window || app.tokens?.context_window || 128000);
+  const lastTurnTok = $derived(app.tokens?.main?.last_turn_tokens ?? 0);
+  const savedTokensEst = $derived(app.telemetry?.saved_tokens_est ?? 0);
+  const latestAnatomy = $derived(app.telemetry?.latest_anatomy);
+  const anatomyTotal = $derived(
+    latestAnatomy
+      ? latestAnatomy.sys +
+          latestAnatomy.repomap +
+          latestAnatomy.tools +
+          latestAnatomy.chat +
+          latestAnatomy.tool_out +
+          latestAnatomy.condense
+      : 0
+  );
   const activeProv = $derived(app.project?.provider || app.setupStatus?.active_provider || '');
   const activeModel = $derived(app.project?.model || app.setupStatus?.active_model || '');
   const hasProviderReady = $derived(app.hasProviderReady);
@@ -159,7 +181,7 @@
 
 {#if app.bootstrapping}
   <div class="boot">
-    <span class="pill pill-main">Tether v0.3.0</span>
+    <span class="pill pill-main">Tether v0.4.0</span>
     <span>Connecting to local workspace…</span>
   </div>
 {:else if app.authRequired}
@@ -280,7 +302,9 @@
             class="btn btn-sm num"
             onclick={() => {
               app.modelPopoverOpen = false;
-              app.usagePopoverOpen = !app.usagePopoverOpen;
+              const nextOpen = !app.usagePopoverOpen;
+              app.usagePopoverOpen = nextOpen;
+              if (nextOpen) void app.refreshTelemetry(false);
             }}
             title="Context pressure & prompt cache hit ratio"
           >
@@ -290,9 +314,9 @@
           </button>
 
           {#if app.usagePopoverOpen}
-            <div class="popover popover-wide card">
+            <div class="popover popover-summary card">
               <div class="pop-head">
-                <strong>Context &amp; Cache Telemetry</strong>
+                <strong>Context &amp; Cache Summary</strong>
                 <button
                   type="button"
                   class="btn btn-sm btn-ghost"
@@ -302,8 +326,53 @@
                   <Icon name="close" size={14} />
                 </button>
               </div>
-              <div class="pop-usage-body pane-scroll">
-                <UsageTab />
+              <div class="pop-summary-body">
+                <div class="sum-kpis">
+                  <div class="sum-kpi">
+                    <span class="muted-sm">Context</span>
+                    <strong class="num" class:warn-pct={pressurePct >= 72}>{pressurePct}%</strong>
+                  </div>
+                  <div class="sum-kpi">
+                    <span class="muted-sm">Cache Hit</span>
+                    <strong class="num cache-pct">{cachePct}%</strong>
+                  </div>
+                  <div class="sum-kpi">
+                    <span class="muted-sm">Re-reads Saved</span>
+                    <strong class="num cache-pct">~{savedTokensEst.toLocaleString()}</strong>
+                  </div>
+                </div>
+                <div class="sum-bar-track" title={`${lastTurnTok.toLocaleString()} / ${ctxWindow.toLocaleString()} tokens`}>
+                  <div class="sum-bar-fill" class:warn={pressurePct >= 72} style:width={`${Math.min(100, pressurePct)}%`}></div>
+                </div>
+                <div class="muted-sm num">
+                  Last turn: {lastTurnTok.toLocaleString()} / {ctxWindow.toLocaleString()} tok
+                  {#if anatomyTotal > 0}
+                    • Map ~{latestAnatomy!.repomap} · Tools ~{latestAnatomy!.tools} · Out ~{latestAnatomy!.tool_out}
+                  {/if}
+                </div>
+              </div>
+              <div class="pop-acts">
+                <button
+                  type="button"
+                  class="btn btn-sm btn-warn"
+                  disabled={app.compacting || app.turnActive}
+                  onclick={() => app.compactNow()}
+                >
+                  {app.compacting ? 'Compacting…' : 'Compact Now'}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  onclick={() => {
+                    app.usagePopoverOpen = false;
+                    app.activeView = 'chat';
+                    app.drawerOpen = true;
+                    app.workbenchTab = 'usage';
+                    void app.refreshTelemetry(true);
+                  }}
+                >
+                  Open Full Observatory
+                </button>
               </div>
             </div>
           {/if}
@@ -373,15 +442,17 @@
     </header>
 
     <main class="main-area">
-      {#if app.activeView === 'settings'}
-        {#await import('./views/SettingsView.svelte')}
-          <div class="boot"><span>Loading settings…</span></div>
-        {:then { default: SettingsView }}
-          <SettingsView />
-        {/await}
-      {:else}
-        <ChatWorkspace />
-      {/if}
+      {#key app.workspaceId}
+        {#if app.activeView === 'settings'}
+          {#await import('./views/SettingsView.svelte')}
+            <div class="boot"><span>Loading settings…</span></div>
+          {:then { default: SettingsView }}
+            <SettingsView />
+          {/await}
+        {:else}
+          <ChatWorkspace />
+        {/if}
+      {/key}
     </main>
   </div>
 
@@ -476,7 +547,7 @@
   }
 
   .branch {
-    color: var(--text-muted);
+    color: var(--subtext);
     font-size: 12px;
   }
 
@@ -539,8 +610,8 @@
     right: auto;
   }
 
-  .popover-wide {
-    width: min(520px, 92vw);
+  .popover-summary {
+    width: min(370px, 90vw);
   }
 
   .pop-head,
@@ -551,8 +622,49 @@
     gap: 8px;
   }
 
-  .pop-usage-body {
-    max-height: 70dvh;
+  .pop-summary-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .sum-kpis {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .sum-kpi {
+    background: var(--mantle);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    padding: 6px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .muted-sm {
+    color: var(--muted);
+    font-size: 11px;
+  }
+
+  .sum-bar-track {
+    height: 7px;
+    background: var(--mantle);
+    border-radius: 999px;
+    overflow: hidden;
+    border: 1px solid var(--border-subtle);
+  }
+
+  .sum-bar-fill {
+    height: 100%;
+    background: var(--main);
+    transition: width 200ms ease;
+  }
+
+  .sum-bar-fill.warn {
+    background: var(--danger);
   }
 
   .main-area {

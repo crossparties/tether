@@ -15,6 +15,7 @@ package harness
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -58,7 +59,10 @@ func runTurn(r *Runner, ctx context.Context, line string) (res turnResult) {
 	}()
 
 	res.answer, res.err = r.Run(sigCtx, line)
+	var se *StuckError
 	switch {
+	case errors.As(res.err, &se) && se.Resumable:
+		res.outcome = "paused"
 	case res.err != nil:
 		res.outcome = "failed"
 	case sigCtx.Err() != nil:
@@ -78,7 +82,11 @@ func runTurn(r *Runner, ctx context.Context, line string) (res turnResult) {
 // Exported because the one-shot CLI path renders the same mark without going
 // through runTurn.
 func DoneRule(outcome string, d time.Duration) string {
-	return ui.Rule(fmt.Sprintf("%s · %s", outcome, formatElapsed(d)))
+	label := fmt.Sprintf("%s · %s", outcome, formatElapsed(d))
+	if outcome == "paused" {
+		label = ui.Warn(label)
+	}
+	return ui.Rule(label)
 }
 
 // formatElapsed keeps the summary short: sub-second turns read "0.4s", long

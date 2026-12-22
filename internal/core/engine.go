@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -14,21 +15,27 @@ import (
 	"time"
 
 	"github.com/crossparties/tether/internal/mount"
+	"github.com/crossparties/tether/internal/pagination"
 	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
 )
 
 // Engine is the core Tether engine managing sessions, guardrails, and project memory.
 type Engine struct {
-	DB        *sql.DB // Write handle for .tether/session.db (kept for compatibility; equals writeDB)
-	writeDB   *sql.DB
-	readDB    *sql.DB
-	cacheDB   *sql.DB
-	Workspace string
-	SessionID string
-	Branch    string
-	mu        sync.RWMutex
-	mode      string // "code" | "plan" — backed by SQLite
+	DB               *sql.DB // Write handle for .tether/session.db (kept for compatibility; equals writeDB)
+	writeDB          *sql.DB
+	readDB           *sql.DB
+	cacheDB          *sql.DB
+	telemetryMu      sync.Mutex
+	telemetryWriteDB *sql.DB
+	telemetryReadDB  *sql.DB
+	telemetryClosed  bool
+	Workspace        string
+	SessionID        string
+	Branch           string
+	SchemaWarning    string // Non-empty when session.db user_version is newer than this binary's SchemaVersion
+	mu               sync.RWMutex
+	mode             string // "code" | "plan" — backed by SQLite
 }
 
 // WriteDB returns the serialized write connection pool for .tether/session.db.
@@ -82,11 +89,17 @@ func DetectGitBranch(workspace string) string {
 	return "default"
 }
 
+// AppVersion is the single Go source of truth for the running Tether release version.
+const AppVersion = "0.4.0"
+
 // SchemaVersion tracks the database schema version for fast-path startup.
-// Bump this whenever the migrate() schema gains a table: migrate() exits early
-// when PRAGMA user_version >= SchemaVersion, so a new CREATE TABLE without a
-// bump is silently never executed on existing databases.
-const SchemaVersion = 5
+// Bump this whenever the migrate() schema gains a table or index: migrate() exits early
+// when PRAGMA user_version == SchemaVersion and all required tables exist.
+const SchemaVersion = 7
+
+// CacheSchemaVersion tracks .tether/cache.db schema version so read-heavy startups
+// (such as `tether hook`) skip cache DDL write locks once initialized.
+const CacheSchemaVersion = 2
 
 func sqliteDSN(path string, readOnly bool) string {
 	abs, err := filepath.Abs(path)
@@ -272,7 +285,7 @@ func (e *Engine) Close() error {
 		e.readDB = nil
 	}
 	if e.writeDB != nil {
-		_, _ = e.writeDB.Exec("PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);")
+		_, _ = e.writeDB.Exec("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);")
 		if err := e.writeDB.Close(); err != nil {
 			errs = append(errs, err)
 		}
@@ -280,11 +293,14 @@ func (e *Engine) Close() error {
 		e.DB = nil
 	}
 	if e.cacheDB != nil {
-		_, _ = e.cacheDB.Exec("PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);")
+		_, _ = e.cacheDB.Exec("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);")
 		if err := e.cacheDB.Close(); err != nil {
 			errs = append(errs, err)
 		}
 		e.cacheDB = nil
+	}
+	if err := e.closeTelemetryDB(); err != nil {
+		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }
@@ -304,17 +320,19 @@ var requiredTables = []string{
 	"conversation_threads",
 	"conversation_events",
 	"crew_sessions",
+	"crew_leases",
 	"mounted_files",
 	"mount_ignore_rules",
 	"api_keys_meta",
+	"memory_fts",
 }
 
-// missingTables returns the required tables absent from session.db.
-func (e *Engine) missingTables() ([]string, error) {
+// missingTablesOn returns required tables absent from the given querier.
+func missingTablesOn(queryRow func(string, ...any) *sql.Row, tables []string) ([]string, error) {
 	var missing []string
-	for _, table := range requiredTables {
+	for _, table := range tables {
 		var name string
-		err := e.writeDB.QueryRow(
+		err := queryRow(
 			"SELECT name FROM sqlite_master WHERE type='table' AND name = ?", table).Scan(&name)
 		if err == sql.ErrNoRows {
 			missing = append(missing, table)
@@ -327,13 +345,82 @@ func (e *Engine) missingTables() ([]string, error) {
 	return missing, nil
 }
 
+// missingTables returns the required tables absent from session.db.
+func (e *Engine) missingTables() ([]string, error) {
+	return missingTablesOn(e.writeDB.QueryRow, requiredTables)
+}
+
 // migrate creates all required session.db tables and indexes (fast-paths if schema is up-to-date).
+// All DDL runs inside a BEGIN IMMEDIATE transaction so concurrent Tether processes never race DDL.
 func (e *Engine) migrate() error {
 	var currentVersion int
 	_ = e.writeDB.QueryRow("PRAGMA user_version;").Scan(&currentVersion)
-	if currentVersion >= SchemaVersion {
+	if currentVersion > SchemaVersion {
+		missing, err := e.missingTables()
+		if err != nil {
+			return err
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("session.db schema v%d is newer than this tether binary (supports up to v%d) and is missing required tables (%s); upgrade tether",
+				currentVersion, SchemaVersion, strings.Join(missing, ", "))
+		}
+		e.SchemaWarning = fmt.Sprintf("session.db schema v%d is newer than binary v%d; running in forward-compatible mode", currentVersion, SchemaVersion)
+		return nil
+	}
+	if currentVersion == SchemaVersion {
 		missing, err := e.missingTables()
 		if err == nil && len(missing) == 0 {
+			return nil
+		}
+	}
+
+	ctx := context.Background()
+	conn, err := e.writeDB.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE;"); err != nil {
+		return fmt.Errorf("begin migration transaction: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(ctx, "ROLLBACK;")
+		}
+	}()
+
+	// Re-check inside BEGIN IMMEDIATE in case another process just completed migration.
+	currentVersion = 0
+	_ = conn.QueryRowContext(ctx, "PRAGMA user_version;").Scan(&currentVersion)
+	if currentVersion > SchemaVersion {
+		missing, merr := missingTablesOn(func(q string, args ...any) *sql.Row {
+			return conn.QueryRowContext(ctx, q, args...)
+		}, requiredTables)
+		if merr != nil {
+			return merr
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("session.db schema v%d is newer than this tether binary (supports up to v%d) and is missing required tables (%s); upgrade tether",
+				currentVersion, SchemaVersion, strings.Join(missing, ", "))
+		}
+		e.SchemaWarning = fmt.Sprintf("session.db schema v%d is newer than binary v%d; running in forward-compatible mode", currentVersion, SchemaVersion)
+		if _, err := conn.ExecContext(ctx, "COMMIT;"); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	}
+	if currentVersion == SchemaVersion {
+		missing, merr := missingTablesOn(func(q string, args ...any) *sql.Row {
+			return conn.QueryRowContext(ctx, q, args...)
+		}, requiredTables)
+		if merr == nil && len(missing) == 0 {
+			if _, err := conn.ExecContext(ctx, "COMMIT;"); err != nil {
+				return err
+			}
+			committed = true
 			return nil
 		}
 	}
@@ -367,10 +454,12 @@ func (e *Engine) migrate() error {
 	CREATE TABLE IF NOT EXISTS decisions (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		session_id TEXT REFERENCES sessions(id),
+		thread_id TEXT NOT NULL DEFAULT '',
 		git_branch TEXT DEFAULT 'default',
 		topic TEXT,
 		decision TEXT,
 		reason TEXT,
+		tags TEXT NOT NULL DEFAULT '',
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	);
 
@@ -378,7 +467,18 @@ func (e *Engine) migrate() error {
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		pattern_type TEXT,
 		description TEXT,
+		rel_path TEXT NOT NULL DEFAULT '',
+		confidence INTEGER NOT NULL DEFAULT 1,
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+		kind,
+		ref_id UNINDEXED,
+		scope,
+		title,
+		body,
+		tokenize='porter unicode61'
 	);
 
 	CREATE TABLE IF NOT EXISTS todos (
@@ -404,6 +504,7 @@ func (e *Engine) migrate() error {
 
 	CREATE TABLE IF NOT EXISTS conversation_threads (
 		id TEXT PRIMARY KEY,
+		session_id TEXT NOT NULL DEFAULT '',
 		workspace TEXT NOT NULL DEFAULT '',
 		git_branch TEXT NOT NULL DEFAULT 'default',
 		title TEXT NOT NULL DEFAULT '',
@@ -417,9 +518,14 @@ func (e *Engine) migrate() error {
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		thread_id TEXT NOT NULL REFERENCES conversation_threads(id),
 		crew_id TEXT NOT NULL DEFAULT '',
+		turn_id TEXT NOT NULL DEFAULT '',
 		seq INTEGER NOT NULL,
 		role TEXT NOT NULL,
 		usage_id TEXT NOT NULL DEFAULT 'main',
+		visibility TEXT NOT NULL DEFAULT 'process',
+		channel TEXT NOT NULL DEFAULT 'background',
+		tool_name TEXT NOT NULL DEFAULT '',
+		target_path TEXT NOT NULL DEFAULT '',
 		payload_json TEXT NOT NULL DEFAULT '{}',
 		token_est INTEGER NOT NULL DEFAULT 0,
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
@@ -437,6 +543,14 @@ func (e *Engine) migrate() error {
 		summary TEXT NOT NULL DEFAULT '',
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 		closed_at DATETIME
+	);
+
+	CREATE TABLE IF NOT EXISTS crew_leases (
+		rel_path TEXT PRIMARY KEY,
+		crew_id TEXT NOT NULL REFERENCES crew_sessions(id) ON DELETE CASCADE,
+		parent_thread_id TEXT NOT NULL DEFAULT '',
+		expires_at DATETIME,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	);
 
 	CREATE TABLE IF NOT EXISTS mounted_files (
@@ -466,41 +580,137 @@ func (e *Engine) migrate() error {
 	);
 
 	CREATE INDEX IF NOT EXISTS idx_conversation_events_thread_seq ON conversation_events(thread_id, seq);
+	CREATE INDEX IF NOT EXISTS idx_conversation_events_thread_crew_seq ON conversation_events(thread_id, crew_id, seq DESC);
+	CREATE INDEX IF NOT EXISTS idx_conversation_threads_updated ON conversation_threads(updated_at DESC, created_at DESC, id DESC);
+	CREATE INDEX IF NOT EXISTS idx_crew_sessions_parent_created ON crew_sessions(parent_thread_id, created_at DESC);
+	CREATE INDEX IF NOT EXISTS idx_decisions_created ON decisions(created_at DESC, id DESC);
+	CREATE INDEX IF NOT EXISTS idx_learned_patterns_created ON learned_patterns(created_at DESC, id DESC);
 	CREATE INDEX IF NOT EXISTS idx_session_context_session_id ON session_context(session_id);
 	CREATE INDEX IF NOT EXISTS idx_todos_session_status ON todos(session_id, status);
 	CREATE INDEX IF NOT EXISTS idx_decisions_git_branch ON decisions(git_branch);
 	CREATE INDEX IF NOT EXISTS idx_approval_grants_session_expires ON approval_grants(session_id, expires_at);
 	`
-	if _, err := e.writeDB.Exec(schema); err != nil {
+	if _, err := conn.ExecContext(ctx, schema); err != nil {
 		return err
 	}
 
-	// Non-breaking migrations for existing v1-v4 databases
-	_, _ = e.writeDB.Exec("ALTER TABLE sessions ADD COLUMN mode TEXT DEFAULT 'code';")
-	_, _ = e.writeDB.Exec("ALTER TABLE sessions ADD COLUMN git_branch TEXT DEFAULT 'default';")
-	_, _ = e.writeDB.Exec("ALTER TABLE decisions ADD COLUMN git_branch TEXT DEFAULT 'default';")
-	_, _ = e.writeDB.Exec("ALTER TABLE todos ADD COLUMN git_branch TEXT DEFAULT 'default';")
-	_, _ = e.writeDB.Exec("ALTER TABLE todos ADD COLUMN version INTEGER DEFAULT 1;")
+	// Additive non-breaking column migrations for legacy v1-v6 databases
+	_, _ = conn.ExecContext(ctx, "ALTER TABLE sessions ADD COLUMN mode TEXT DEFAULT 'code';")
+	_, _ = conn.ExecContext(ctx, "ALTER TABLE sessions ADD COLUMN git_branch TEXT DEFAULT 'default';")
+	_, _ = conn.ExecContext(ctx, "ALTER TABLE decisions ADD COLUMN git_branch TEXT DEFAULT 'default';")
+	_, _ = conn.ExecContext(ctx, "ALTER TABLE decisions ADD COLUMN thread_id TEXT NOT NULL DEFAULT '';")
+	_, _ = conn.ExecContext(ctx, "ALTER TABLE decisions ADD COLUMN tags TEXT NOT NULL DEFAULT '';")
+	_, _ = conn.ExecContext(ctx, "ALTER TABLE learned_patterns ADD COLUMN rel_path TEXT NOT NULL DEFAULT '';")
+	_, _ = conn.ExecContext(ctx, "ALTER TABLE learned_patterns ADD COLUMN confidence INTEGER NOT NULL DEFAULT 1;")
+	_, _ = conn.ExecContext(ctx, "ALTER TABLE todos ADD COLUMN git_branch TEXT DEFAULT 'default';")
+	_, _ = conn.ExecContext(ctx, "ALTER TABLE todos ADD COLUMN version INTEGER DEFAULT 1;")
+	_, _ = conn.ExecContext(ctx, "ALTER TABLE conversation_threads ADD COLUMN session_id TEXT NOT NULL DEFAULT '';")
+	_, _ = conn.ExecContext(ctx, "ALTER TABLE conversation_events ADD COLUMN turn_id TEXT NOT NULL DEFAULT '';")
+	_, _ = conn.ExecContext(ctx, "ALTER TABLE conversation_events ADD COLUMN visibility TEXT NOT NULL DEFAULT 'process';")
+	_, _ = conn.ExecContext(ctx, "ALTER TABLE conversation_events ADD COLUMN channel TEXT NOT NULL DEFAULT 'background';")
+	_, _ = conn.ExecContext(ctx, "ALTER TABLE conversation_events ADD COLUMN tool_name TEXT NOT NULL DEFAULT '';")
+	_, _ = conn.ExecContext(ctx, "ALTER TABLE conversation_events ADD COLUMN target_path TEXT NOT NULL DEFAULT '';")
+
+	// v7 indexes (created after additive ALTER TABLE so legacy v6 DBs have the columns first)
+	v7Indexes := `
+	CREATE INDEX IF NOT EXISTS idx_sessions_branch_active ON sessions(status, git_branch, updated_at DESC);
+	CREATE INDEX IF NOT EXISTS idx_conv_threads_session ON conversation_threads(session_id, updated_at DESC);
+	CREATE INDEX IF NOT EXISTS idx_conv_events_ui_visible ON conversation_events(thread_id, crew_id, seq DESC) WHERE visibility = 'visible';
+	CREATE INDEX IF NOT EXISTS idx_conv_events_condensation ON conversation_events(thread_id, crew_id, seq DESC) WHERE role = 'condensation';
+	CREATE INDEX IF NOT EXISTS idx_conv_events_turn ON conversation_events(thread_id, turn_id, seq);
+	CREATE INDEX IF NOT EXISTS idx_crew_leases_crew ON crew_leases(crew_id);
+	`
+	if _, err := conn.ExecContext(ctx, v7Indexes); err != nil {
+		return err
+	}
+
+	if currentVersion < 7 {
+		if err := backfillV7Schema(ctx, conn); err != nil {
+			return err
+		}
+	}
 
 	// Drop legacy v4 tables/triggers removed in v5 (FTS cache moved to .tether/cache.db)
-	cleanup := `
-	DROP TABLE IF EXISTS pending_proposals;
-	DROP TRIGGER IF EXISTS kb_ai;
-	DROP TRIGGER IF EXISTS kb_ad;
-	DROP TRIGGER IF EXISTS kb_au;
-	DROP TABLE IF EXISTS kb_fts;
-	DROP TABLE IF EXISTS kb_documents;
-	`
-	if _, err := e.writeDB.Exec(cleanup); err != nil {
-		return err
+	if currentVersion < 5 {
+		cleanup := `
+		DROP TABLE IF EXISTS pending_proposals;
+		DROP TRIGGER IF EXISTS kb_ai;
+		DROP TRIGGER IF EXISTS kb_ad;
+		DROP TRIGGER IF EXISTS kb_au;
+		DROP TABLE IF EXISTS kb_fts;
+		DROP TABLE IF EXISTS kb_documents;
+		`
+		if _, err := conn.ExecContext(ctx, cleanup); err != nil {
+			return err
+		}
 	}
 
-	_, _ = e.writeDB.Exec(fmt.Sprintf("PRAGMA user_version = %d;", SchemaVersion))
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d;", SchemaVersion)); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT;"); err != nil {
+		return err
+	}
+	committed = true
 	return nil
 }
 
+var requiredCacheTables = []string{
+	"cache_meta",
+	"workspace_files",
+	"kb_documents",
+	"kb_fts",
+	"repomap_tags",
+	"repo_files",
+	"repo_symbols",
+	"repo_symbols_fts",
+	"repo_refs",
+}
+
 // migrateCache initializes .tether/cache.db tables, indexes, and FTS5 triggers.
+// Uses PRAGMA user_version fast-path so read-heavy invocations skip cache DDL write locks.
 func (e *Engine) migrateCache() error {
+	var currentVersion int
+	_ = e.cacheDB.QueryRow("PRAGMA user_version;").Scan(&currentVersion)
+	if currentVersion >= CacheSchemaVersion {
+		missing, err := missingTablesOn(e.cacheDB.QueryRow, requiredCacheTables)
+		if err == nil && len(missing) == 0 {
+			return nil
+		}
+	}
+
+	ctx := context.Background()
+	conn, err := e.cacheDB.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE;"); err != nil {
+		return fmt.Errorf("begin cache migration transaction: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(ctx, "ROLLBACK;")
+		}
+	}()
+
+	currentVersion = 0
+	_ = conn.QueryRowContext(ctx, "PRAGMA user_version;").Scan(&currentVersion)
+	if currentVersion >= CacheSchemaVersion {
+		missing, merr := missingTablesOn(func(q string, args ...any) *sql.Row {
+			return conn.QueryRowContext(ctx, q, args...)
+		}, requiredCacheTables)
+		if merr == nil && len(missing) == 0 {
+			if _, err := conn.ExecContext(ctx, "COMMIT;"); err != nil {
+				return err
+			}
+			committed = true
+			return nil
+		}
+	}
+
 	schema := `
 	CREATE TABLE IF NOT EXISTS kb_documents (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -542,8 +752,22 @@ func (e *Engine) migrateCache() error {
 		tags_json TEXT NOT NULL DEFAULT '[]'
 	);
 	`
-	_, err := e.cacheDB.Exec(schema)
-	return err
+	if _, err := conn.ExecContext(ctx, schema); err != nil {
+		return err
+	}
+	if err := migrateCacheV2Schema(ctx, conn, e.Workspace, currentVersion); err != nil {
+		return err
+	}
+	if currentVersion < CacheSchemaVersion {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d;", CacheSchemaVersion)); err != nil {
+			return err
+		}
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT;"); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 // ensureGitignore adds .tether runtime artifacts to .gitignore.
@@ -568,6 +792,7 @@ func (e *Engine) ensureGitignore() error {
 
 	required := []string{
 		".tether/session.db*",
+		".tether/telemetry.db*",
 		".tether/cache.db*",
 		".tether/snapshots/",
 		".tether/PLAN.md",
@@ -641,6 +866,7 @@ func (e *Engine) loadOrCreateSession() error {
 	e.mode = mode
 
 	_, _ = e.writeDB.Exec(`UPDATE sessions SET updated_at = CURRENT_TIMESTAMP, git_branch = ? WHERE id = ?`, e.Branch, id)
+	_, _ = e.writeDB.Exec(`UPDATE conversation_threads SET git_branch = ?, mode = ? WHERE id = ? OR session_id = ?`, e.Branch, mode, id, id)
 	return nil
 }
 
@@ -721,7 +947,7 @@ func (e *Engine) GetRecentContext(limit int) ([]ContextEntry, error) {
 	rows, err := e.readDB.Query(`
 		SELECT agent, role, content, created_at FROM session_context
 		WHERE session_id = ?
-		ORDER BY created_at DESC LIMIT ?
+		ORDER BY created_at DESC, id DESC LIMIT ?
 	`, e.SessionID, limit)
 	if err != nil {
 		return nil, err
@@ -738,6 +964,36 @@ func (e *Engine) GetRecentContext(limit int) ([]ContextEntry, error) {
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	// When session_context has no rows (Runner writes exclusively to conversation_events in v7),
+	// project recent visible user/assistant turns so external hooks stay informed without spam duplication.
+	if len(entries) == 0 && limit > 0 {
+		evRows, evErr := e.readDB.Query(`
+			SELECT usage_id, role, payload_json, created_at
+			FROM conversation_events
+			WHERE thread_id = ? AND crew_id = '' AND visibility = 'visible' AND role IN ('user', 'assistant')
+			ORDER BY seq DESC, id DESC LIMIT ?
+		`, e.SessionID, limit)
+		if evErr == nil {
+			defer evRows.Close()
+			for evRows.Next() {
+				var agent, role, payload string
+				var created time.Time
+				if err := evRows.Scan(&agent, &role, &payload, &created); err != nil {
+					break
+				}
+				content := extractDisplayTextFromEventPayload(payload)
+				if strings.TrimSpace(content) == "" {
+					continue
+				}
+				entries = append(entries, ContextEntry{
+					Agent:     agent,
+					Role:      role,
+					Content:   content,
+					CreatedAt: created,
+				})
+			}
+		}
 	}
 	return entries, nil
 }
@@ -871,9 +1127,20 @@ func (e *Engine) SetPinnedKeyID(keyID string) error {
 // --- Decisions ---
 
 func (e *Engine) AddDecision(topic, decision, reason string) error {
-	_, err := e.writeDB.Exec(`INSERT INTO decisions (session_id, git_branch, topic, decision, reason) VALUES (?, ?, ?, ?, ?)`,
+	res, err := e.writeDB.Exec(`INSERT INTO decisions (session_id, git_branch, topic, decision, reason) VALUES (?, ?, ?, ?, ?)`,
 		e.SessionID, e.Branch, topic, decision, reason)
-	return err
+	if err != nil {
+		return err
+	}
+	if id, ierr := res.LastInsertId(); ierr == nil && id > 0 {
+		body := strings.TrimSpace(decision)
+		if strings.TrimSpace(reason) != "" {
+			body += " (reason: " + strings.TrimSpace(reason) + ")"
+		}
+		_, _ = e.writeDB.Exec(`INSERT INTO memory_fts (kind, ref_id, scope, title, body) VALUES ('decision', ?, ?, ?, ?)`,
+			id, e.Branch, topic, body)
+	}
+	return nil
 }
 
 func (e *Engine) GetDecisions() ([]Decision, error) {
@@ -897,6 +1164,44 @@ func (e *Engine) GetDecisions() ([]Decision, error) {
 	return decisions, nil
 }
 
+// ListDecisionsPage returns offset-paginated decisions ordered newest-first.
+func (e *Engine) ListDecisionsPage(req pagination.OffsetRequest) (pagination.OffsetPage[Decision], error) {
+	if e == nil || e.readDB == nil {
+		return pagination.OffsetPage[Decision]{}, fmt.Errorf("engine is closed")
+	}
+	req = pagination.NormalizeOffsetRequest(req, 30, 200)
+	var total int
+	if err := e.readDB.QueryRow(`SELECT COUNT(*) FROM decisions`).Scan(&total); err != nil {
+		return pagination.OffsetPage[Decision]{}, err
+	}
+	rows, err := e.readDB.Query(`
+		SELECT id, topic, decision, reason, created_at
+		FROM decisions
+		ORDER BY created_at DESC, id DESC
+		LIMIT ? OFFSET ?
+	`, req.Limit, req.Offset)
+	if err != nil {
+		return pagination.OffsetPage[Decision]{}, err
+	}
+	defer rows.Close()
+
+	items := make([]Decision, 0)
+	for rows.Next() {
+		var d Decision
+		if err := rows.Scan(&d.ID, &d.Topic, &d.Decision, &d.Reason, &d.CreatedAt); err != nil {
+			return pagination.OffsetPage[Decision]{}, err
+		}
+		items = append(items, d)
+	}
+	if err := rows.Err(); err != nil {
+		return pagination.OffsetPage[Decision]{}, err
+	}
+	return pagination.OffsetPage[Decision]{
+		Items: items,
+		Meta:  pagination.NewOffsetMeta(total, req.Limit, req.Offset, len(items)),
+	}, nil
+}
+
 func (e *Engine) DeleteDecision(id int64) error {
 	if e == nil || e.writeDB == nil {
 		return fmt.Errorf("engine is closed")
@@ -908,6 +1213,7 @@ func (e *Engine) DeleteDecision(id int64) error {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return sql.ErrNoRows
 	}
+	_, _ = e.writeDB.Exec(`DELETE FROM memory_fts WHERE kind = 'decision' AND ref_id = ?`, id)
 	return nil
 }
 
@@ -940,9 +1246,16 @@ func (e *Engine) InjectDecisions(limit int) ([]Decision, error) {
 // --- Learned Patterns ---
 
 func (e *Engine) AddPattern(patternType, description string) error {
-	_, err := e.writeDB.Exec(`INSERT INTO learned_patterns (pattern_type, description) VALUES (?, ?)`,
+	res, err := e.writeDB.Exec(`INSERT INTO learned_patterns (pattern_type, description) VALUES (?, ?)`,
 		patternType, description)
-	return err
+	if err != nil {
+		return err
+	}
+	if id, ierr := res.LastInsertId(); ierr == nil && id > 0 {
+		_, _ = e.writeDB.Exec(`INSERT INTO memory_fts (kind, ref_id, scope, title, body) VALUES ('pattern', ?, ?, ?, ?)`,
+			id, e.Branch, patternType, description)
+	}
+	return nil
 }
 
 func (e *Engine) GetPatterns() ([]Pattern, error) {
@@ -966,6 +1279,44 @@ func (e *Engine) GetPatterns() ([]Pattern, error) {
 	return patterns, nil
 }
 
+// ListPatternsPage returns offset-paginated learned patterns ordered newest-first.
+func (e *Engine) ListPatternsPage(req pagination.OffsetRequest) (pagination.OffsetPage[Pattern], error) {
+	if e == nil || e.readDB == nil {
+		return pagination.OffsetPage[Pattern]{}, fmt.Errorf("engine is closed")
+	}
+	req = pagination.NormalizeOffsetRequest(req, 30, 200)
+	var total int
+	if err := e.readDB.QueryRow(`SELECT COUNT(*) FROM learned_patterns`).Scan(&total); err != nil {
+		return pagination.OffsetPage[Pattern]{}, err
+	}
+	rows, err := e.readDB.Query(`
+		SELECT id, pattern_type, description, created_at
+		FROM learned_patterns
+		ORDER BY created_at DESC, id DESC
+		LIMIT ? OFFSET ?
+	`, req.Limit, req.Offset)
+	if err != nil {
+		return pagination.OffsetPage[Pattern]{}, err
+	}
+	defer rows.Close()
+
+	items := make([]Pattern, 0)
+	for rows.Next() {
+		var p Pattern
+		if err := rows.Scan(&p.ID, &p.Type, &p.Description, &p.CreatedAt); err != nil {
+			return pagination.OffsetPage[Pattern]{}, err
+		}
+		items = append(items, p)
+	}
+	if err := rows.Err(); err != nil {
+		return pagination.OffsetPage[Pattern]{}, err
+	}
+	return pagination.OffsetPage[Pattern]{
+		Items: items,
+		Meta:  pagination.NewOffsetMeta(total, req.Limit, req.Offset, len(items)),
+	}, nil
+}
+
 func (e *Engine) DeletePattern(id int64) error {
 	if e == nil || e.writeDB == nil {
 		return fmt.Errorf("engine is closed")
@@ -977,6 +1328,7 @@ func (e *Engine) DeletePattern(id int64) error {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return sql.ErrNoRows
 	}
+	_, _ = e.writeDB.Exec(`DELETE FROM memory_fts WHERE kind = 'pattern' AND ref_id = ?`, id)
 	return nil
 }
 
@@ -1013,8 +1365,10 @@ func (e *Engine) SetMode(mode string) error {
 	defer e.mu.Unlock()
 	e.mode = mode
 	if e.SessionID != "" && e.writeDB != nil {
-		_, err := e.writeDB.Exec(`UPDATE sessions SET mode = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, mode, e.SessionID)
-		return err
+		if _, err := e.writeDB.Exec(`UPDATE sessions SET mode = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, mode, e.SessionID); err != nil {
+			return err
+		}
+		_, _ = e.writeDB.Exec(`UPDATE conversation_threads SET mode = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? OR session_id = ?`, mode, e.SessionID, e.SessionID)
 	}
 	return nil
 }
@@ -1142,10 +1496,21 @@ func (e *Engine) IndexFile(filePath string) error {
 	}
 	defer insStmt.Close()
 
-	if err := indexFileChunks(delStmt, insStmt, filePath, string(content)); err != nil {
+	relStore := dec.RelPath
+	if relStore == "" {
+		relStore = filepath.ToSlash(filepath.Clean(filePath))
+	}
+	if filePath != relStore {
+		_, _ = delStmt.Exec(filePath)
+	}
+	if err := indexFileChunks(delStmt, insStmt, relStore, string(content)); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	_ = e.SetCacheMeta("kb_rules_hash", e.ComputeMountRulesHash())
+	return nil
 }
 
 // IndexDirectory indexes authorized matching files in dirPath inside a single
@@ -1175,7 +1540,11 @@ func (e *Engine) IndexDirectory(dirPath string, extensions []string) (int, error
 		}
 	}
 
-	var files []string
+	type indexTarget struct {
+		absPath string
+		relPath string
+	}
+	var files []indexTarget
 	walkErr := filepath.WalkDir(canonDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -1214,10 +1583,19 @@ func (e *Engine) IndexDirectory(dirPath string, extensions []string) (int, error
 		if ierr != nil || info.Size() > 1024*1024 {
 			return nil
 		}
-		if dec := mountEngine.AuthorizePath(path, mount.OpRead, "code"); !dec.Allowed || dec.IsDir {
+		dec := mountEngine.AuthorizePath(path, mount.OpRead, "code")
+		if !dec.Allowed || dec.IsDir {
 			return nil
 		}
-		files = append(files, path)
+		relStore := dec.RelPath
+		if relStore == "" {
+			if r, rerr := filepath.Rel(e.Workspace, path); rerr == nil {
+				relStore = filepath.ToSlash(filepath.Clean(r))
+			} else {
+				relStore = filepath.ToSlash(path)
+			}
+		}
+		files = append(files, indexTarget{absPath: path, relPath: relStore})
 		return nil
 	})
 	if walkErr != nil {
@@ -1226,12 +1604,12 @@ func (e *Engine) IndexDirectory(dirPath string, extensions []string) (int, error
 
 	// Prioritize Markdown documentation (*.md / *.mdx) before other text/code files.
 	sort.Slice(files, func(i, j int) bool {
-		mi := isMarkdownPath(files[i])
-		mj := isMarkdownPath(files[j])
+		mi := isMarkdownPath(files[i].relPath)
+		mj := isMarkdownPath(files[j].relPath)
 		if mi != mj {
 			return mi
 		}
-		return files[i] < files[j]
+		return files[i].relPath < files[j].relPath
 	})
 
 	tx, err := e.cacheDB.Begin()
@@ -1253,12 +1631,15 @@ func (e *Engine) IndexDirectory(dirPath string, extensions []string) (int, error
 	defer insStmt.Close()
 
 	count := 0
-	for _, path := range files {
-		content, readErr := os.ReadFile(path)
+	for _, f := range files {
+		content, readErr := os.ReadFile(f.absPath)
 		if readErr != nil {
 			continue
 		}
-		if err := indexFileChunks(delStmt, insStmt, path, string(content)); err != nil {
+		if f.absPath != f.relPath {
+			_, _ = delStmt.Exec(f.absPath)
+		}
+		if err := indexFileChunks(delStmt, insStmt, f.relPath, string(content)); err != nil {
 			return 0, err
 		}
 		count++
@@ -1266,6 +1647,7 @@ func (e *Engine) IndexDirectory(dirPath string, extensions []string) (int, error
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	_ = e.SetCacheMeta("kb_rules_hash", e.ComputeMountRulesHash())
 	return count, nil
 }
 
@@ -1371,9 +1753,15 @@ func (e *Engine) SearchKB(query string, limit int) ([]KBResult, error) {
 		limit = 10
 	}
 	mountEngine := e.Mount()
-	_, _ = e.ReconcileKB(func(relPath string) bool {
-		return !mountEngine.AuthorizePath(relPath, mount.OpRead, "code").Allowed
-	})
+	curRulesHash := e.ComputeMountRulesHash()
+	if curRulesHash == "" || e.GetCacheMeta("kb_rules_hash") != curRulesHash {
+		_, _ = e.ReconcileKB(func(relPath string) bool {
+			return !mountEngine.AuthorizePath(relPath, mount.OpRead, "code").Allowed
+		})
+		if curRulesHash != "" {
+			_ = e.SetCacheMeta("kb_rules_hash", curRulesHash)
+		}
+	}
 
 	rows, err := e.cacheDB.Query(`
 		SELECT d.file_path, d.chunk_index, snippet(kb_fts, 0, '>>>', '<<<', '...', 64) as snippet,
@@ -1470,6 +1858,61 @@ func (e *Engine) ListTodos(includeCompleted bool) ([]Todo, error) {
 		return nil, err
 	}
 	return todos, nil
+}
+
+// ListTodosPage returns offset-paginated todos for the active session along with
+// exact pending and completed counts across the whole session.
+func (e *Engine) ListTodosPage(includeCompleted bool, req pagination.OffsetRequest) (pagination.OffsetPage[Todo], int, int, error) {
+	if e == nil || e.readDB == nil {
+		return pagination.OffsetPage[Todo]{}, 0, 0, fmt.Errorf("engine is closed")
+	}
+	req = pagination.NormalizeOffsetRequest(req, 50, 200)
+	var pendingTotal, completedTotal int
+	if err := e.readDB.QueryRow(`
+		SELECT
+			COALESCE(SUM(CASE WHEN status != 'completed' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0)
+		FROM todos
+		WHERE session_id = ?
+	`, e.SessionID).Scan(&pendingTotal, &completedTotal); err != nil {
+		return pagination.OffsetPage[Todo]{}, 0, 0, err
+	}
+	total := pendingTotal
+	if includeCompleted {
+		total = pendingTotal + completedTotal
+	}
+
+	query := `SELECT id, description, details, status, created_at, completed_at FROM todos WHERE session_id = ?`
+	if !includeCompleted {
+		query += ` AND status = 'pending'`
+	}
+	query += ` ORDER BY created_at ASC, id ASC LIMIT ? OFFSET ?`
+
+	rows, err := e.readDB.Query(query, e.SessionID, req.Limit, req.Offset)
+	if err != nil {
+		return pagination.OffsetPage[Todo]{}, 0, 0, err
+	}
+	defer rows.Close()
+
+	items := make([]Todo, 0)
+	for rows.Next() {
+		var t Todo
+		var completedAt sql.NullString
+		if err := rows.Scan(&t.ID, &t.Description, &t.Details, &t.Status, &t.CreatedAt, &completedAt); err != nil {
+			return pagination.OffsetPage[Todo]{}, 0, 0, err
+		}
+		if completedAt.Valid {
+			t.CompletedAt = completedAt.String
+		}
+		items = append(items, t)
+	}
+	if err := rows.Err(); err != nil {
+		return pagination.OffsetPage[Todo]{}, 0, 0, err
+	}
+	return pagination.OffsetPage[Todo]{
+		Items: items,
+		Meta:  pagination.NewOffsetMeta(total, req.Limit, req.Offset, len(items)),
+	}, pendingTotal, completedTotal, nil
 }
 
 func (e *Engine) CompleteTodo(id int) error {

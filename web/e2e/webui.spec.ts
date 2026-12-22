@@ -50,6 +50,101 @@ async function startMockAIServer(): Promise<{ url: string; close: () => Promise<
       const turnToolCount = msgs.slice(lastUserIdx + 1).filter((m) => m.role === 'tool').length;
       const lastUserText = lastUserIdx >= 0 ? String(msgs[lastUserIdx]?.content ?? '') : '';
 
+      // Live activity + active prompt flow
+      if (lastUserText.includes('LIVE_ACTIVITY_FLOW')) {
+        if (turnToolCount === 0) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    role: 'assistant',
+                    content: '',
+                    tool_calls: [
+                      {
+                        id: 'tc_live_read_1',
+                        type: 'function',
+                        function: {
+                          name: 'read_file',
+                          arguments: JSON.stringify({ path: 'config.txt' }),
+                        },
+                      },
+                    ],
+                  },
+                  finish_reason: 'tool_calls',
+                },
+              ],
+              usage: { prompt_tokens: 70, completion_tokens: 12 },
+            })
+          );
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 900));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: { role: 'assistant', content: 'LIVE_ACTIVITY_FINISHED_OK' },
+                finish_reason: 'stop',
+              },
+            ],
+            usage: { prompt_tokens: 85, completion_tokens: 10 },
+          })
+        );
+        return;
+      }
+
+      // Non-blocking stuck_detection soft pause + one-click "Lanjutkan" recovery flow
+      if (lastUserText.includes('STUCK_PAUSE_FLOW')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: '',
+                  tool_calls: [
+                    {
+                      id: `tc_stuck_${turnToolCount + 1}`,
+                      type: 'function',
+                      function: {
+                        name: 'read_file',
+                        arguments: JSON.stringify({ path: 'config.txt' }),
+                      },
+                    },
+                  ],
+                },
+                finish_reason: 'tool_calls',
+              },
+            ],
+            usage: { prompt_tokens: 90, completion_tokens: 12 },
+          })
+        );
+        return;
+      }
+
+      if (
+        lastUserText.toLowerCase().includes('continue') &&
+        lastUserText.includes('Previous turn paused because you repeated')
+      ) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: { role: 'assistant', content: 'STUCK_RECOVERED_OK' },
+                finish_reason: 'stop',
+              },
+            ],
+            usage: { prompt_tokens: 110, completion_tokens: 10 },
+          })
+        );
+        return;
+      }
+
       // Slow turn flow for Queue Follow-Up & Stop testing
       if (lastUserText.includes('SLOW_QUEUE_FLOW')) {
         await new Promise((r) => setTimeout(r, 900));
@@ -505,7 +600,8 @@ test.describe('Tether Web UI End-to-End (Firefox)', () => {
 
       // Verify streamed GFM table and code block + Guarded ApprovalCard (Approve Once & Allow Folder shown)
       await expect(page.locator('.md-body table')).toBeVisible({ timeout: 15_000 });
-      await expect(page.getByText('write_file')).toBeVisible();
+      await expect(page.getByText('write_file', { exact: true })).toBeVisible();
+      await expect(page.locator('.live-act')).toContainText('Awaiting approval: write_file config.txt');
       await expect(page.getByRole('button', { name: /Allow Folder/i })).toBeVisible();
       await page.getByRole('button', { name: /Approve Once/i }).click();
 
@@ -680,6 +776,150 @@ test.describe('Tether Web UI End-to-End (Firefox)', () => {
       await expect(page.getByText('SLOW_TURN_FINISHED_OK')).toBeVisible({ timeout: 10_000 });
       await sel.selectOption(emptyId);
       await expect(page.getByText('SLOW_TURN_FINISHED_OK')).toHaveCount(0);
+
+      guards.assertClean();
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('F08: Live Active Prompt + Action Telemetry and Non-Blocking Loop Pause + Resume', async ({ page }) => {
+    const env = await startTetherTestEnv({ preseedKey: true });
+    const guards = attachRuntimeGuards(page);
+    try {
+      await page.goto(env.bootstrapUrl, { waitUntil: 'networkidle' });
+      await expect(page).toHaveTitle('Tether v0.4.0');
+
+      const composer = page.getByLabel('Message Tether');
+
+      // 1. Live active prompt + real action status replaces hardcoded "Agent is working"
+      await composer.fill('LIVE_ACTIVITY_FLOW');
+      await page.getByRole('button', { name: 'Send', exact: true }).click();
+      const liveStatus = page.locator('.live-status');
+      await expect(liveStatus).toBeVisible({ timeout: 5_000 });
+      await expect(liveStatus).toContainText('LIVE_ACTIVITY_FLOW');
+      await expect(page.getByText('Agent is working')).toHaveCount(0);
+      await expect(page.getByText('LIVE_ACTIVITY_FINISHED_OK')).toBeVisible({ timeout: 15_000 });
+
+      // 2. Repeating loop triggers non-blocking yellow Paused card (not hard Error) + one-click Continue
+      await composer.fill('STUCK_PAUSE_FLOW');
+      await page.getByRole('button', { name: 'Send', exact: true }).click();
+      const pausedCard = page.locator('.msg-paused');
+      await expect(pausedCard).toBeVisible({ timeout: 15_000 });
+      await expect(pausedCard).toContainText('Paused');
+      await expect(pausedCard).toContainText('read_file');
+      await expect(pausedCard).toContainText('3×');
+      await expect(page.locator('.msg-err')).toHaveCount(0);
+      await assertNoAxeViolations(page, 'Paused Loop Recovery Card (Mocha)');
+
+      // 3. Clicking "Continue" delivers corrective tail notice and recovers cleanly
+      await pausedCard.getByRole('button', { name: 'Continue', exact: true }).click();
+      await expect(page.getByText('STUCK_RECOVERED_OK')).toBeVisible({ timeout: 15_000 });
+
+      guards.assertClean();
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('F09: Reusable PaginationBar (FilesTab load-more, @file server search, and WCAG AA)', async ({ page }) => {
+    const env = await startTetherTestEnv({ preseedKey: true });
+    const guards = attachRuntimeGuards(page);
+    try {
+      // Seed 115 files under bulk/ so Mounted exceeds the default page size (100)
+      const bulkDir = path.join(env.workspace, 'bulk');
+      await fs.mkdir(bulkDir, { recursive: true });
+      await Promise.all(
+        Array.from({ length: 115 }, (_, i) =>
+          fs.writeFile(path.join(bulkDir, `item_${String(i).padStart(3, '0')}.txt`), `bulk file ${i}\n`)
+        )
+      );
+
+      await page.goto(env.bootstrapUrl, { waitUntil: 'networkidle' });
+
+      // 1. Open Workspace Files panel and verify PaginationBar shows page 1 (100 of >115)
+      await page.getByRole('button', { name: /^Workspace/ }).click();
+      const pgNav = page.getByRole('navigation', { name: 'Load more files' });
+      await expect(pgNav).toBeVisible({ timeout: 5_000 });
+      await expect(pgNav).toContainText(/Showing 100 of \d+ files/);
+      await assertNoAxeViolations(page, 'FilesTab PaginationBar (Mocha)');
+
+      // 2. Click "Load more files" and verify remaining files load cleanly
+      await pgNav.getByRole('button', { name: /Load more files/ }).click();
+      await expect(pgNav).toHaveCount(0, { timeout: 5_000 });
+      await expect(page.getByText('item_114.txt')).toBeVisible();
+
+      // 3. Verify @file server-backed search locates item_114.txt cleanly
+      const composer = page.getByLabel('Message Tether');
+      await composer.fill('@item_114');
+      await expect(page.getByText('bulk/item_114.txt')).toBeVisible({ timeout: 5_000 });
+
+      guards.assertClean();
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test('F10: Asymmetric User-Right/AI-Left Layout, Process Visibility Modes, and Live Dispatch Inspector', async ({ page }) => {
+    const env = await startTetherTestEnv({ preseedKey: true });
+    const guards = attachRuntimeGuards(page);
+    try {
+      await page.goto(env.bootstrapUrl, { waitUntil: 'networkidle' });
+
+      // 1. Open Dispatch Inspector in idle state (replaces hardcoded hint)
+      await page.getByRole('button', { name: 'Inspect', exact: true }).click();
+      const inspector = page.getByRole('region', { name: 'AI Dispatch Inspector' });
+      await expect(inspector).toBeVisible();
+      await expect(inspector).toContainText('deepseek-chat');
+
+      // 2. Run a multi-step tool flow and check User right-aligned vs AI left-aligned
+      const composer = page.getByLabel('Message Tether');
+      await composer.fill('LIVE_ACTIVITY_FLOW');
+      await page.getByRole('button', { name: 'Send', exact: true }).click();
+      await expect(page.getByText('LIVE_ACTIVITY_FINISHED_OK')).toBeVisible({ timeout: 15_000 });
+
+      const userBubble = page.locator('.msg.user').last();
+      const aiBubble = page.locator('.msg.assistant').last();
+      const uBox = await userBubble.boundingBox();
+      const aBox = await aiBubble.boundingBox();
+      expect(uBox).not.toBeNull();
+      expect(aBox).not.toBeNull();
+      expect(uBox!.x).toBeGreaterThan(aBox!.x + 40);
+
+      // 3. Verify tool-group visible in Compact, hidden in Clean, expanded in Detailed
+      const procGroup = page.getByRole('group', { name: 'Process visibility' });
+      await expect(page.locator('.tool-group')).toHaveCount(1);
+      await procGroup.getByRole('button', { name: 'Clean', exact: true }).click();
+      await expect(page.locator('.tool-group')).toHaveCount(0);
+      await expect(page.getByText(/background process step\(s\) hidden/)).toBeVisible();
+      await procGroup.getByRole('button', { name: 'Detailed', exact: true }).click();
+      await expect(page.locator('.tool-group[open]')).toHaveCount(1);
+
+      // 4. Topbar Telemetry Summary Popover -> Open Full Observatory (Usage tab) + Reindex + Mobile overlay check
+      await page.getByRole('button', { name: /ctx/i }).click();
+      await expect(page.getByText('Context & Cache Summary')).toBeVisible();
+      await page.getByRole('button', { name: 'Open Full Observatory', exact: true }).click();
+
+      const usageDrawer = page.getByRole('complementary', { name: 'Workspace Panel' });
+      await expect(usageDrawer).toBeVisible();
+      await expect(usageDrawer.getByText('Context Anatomy (Last Prompt)')).toBeVisible({ timeout: 5_000 });
+      await expect(usageDrawer.getByText('Read Cache Saved')).toBeVisible();
+      await expect(usageDrawer.getByText(/SQLite & Cache/)).toBeVisible();
+      await usageDrawer.getByRole('button', { name: 'Reindex', exact: true }).click();
+      await expect(page.getByText(/Reindexed RepoMap/)).toBeVisible({ timeout: 10_000 });
+
+      await assertNoAxeViolations(page, 'Usage Process Observatory (Mocha)');
+
+      await page.setViewportSize({ width: 375, height: 812 });
+      const mobileOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      expect(mobileOverflow, 'Horizontal overflow at 375x812 with Usage Observatory overlay').toBeLessThanOrEqual(0);
+      await page.setViewportSize({ width: 1280, height: 800 });
+
+      // 5. Verify /usage slash command appears in composer "/" autocomplete
+      await composer.fill('/us');
+      await expect(page.getByRole('listbox', { name: 'Slash commands' })).toContainText('/usage');
+
+      await assertNoAxeViolations(page, 'Chat Architecture v2 (Mocha)');
 
       guards.assertClean();
     } finally {

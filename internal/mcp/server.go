@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/crossparties/tether/internal/core"
 	"github.com/crossparties/tether/internal/mount"
+	"github.com/crossparties/tether/internal/repomap"
 	"github.com/crossparties/tether/internal/safety"
 	"github.com/crossparties/tether/internal/snapshot"
 )
@@ -281,6 +283,72 @@ func (s *Server) recordSnapshotAfter(canonPath string) {
 		return
 	}
 	_ = store.RecordPostHash(turn, canonPath)
+}
+
+func (s *Server) cacheDB() *sql.DB {
+	if s != nil && s.engine != nil {
+		return s.engine.CacheDB()
+	}
+	return nil
+}
+
+func (s *Server) recordSnapshotTelemetry(relPath, canonPath, state, beforeText, afterText string) {
+	if s == nil || s.engine == nil || strings.TrimSpace(relPath) == "" {
+		return
+	}
+	s.snapMu.RLock()
+	turn := s.snapshotTurn
+	crew := s.snapshotCrew
+	s.snapMu.RUnlock()
+	if turn == "" {
+		turn = "direct"
+	}
+	preHash := ""
+	if beforeText != "" {
+		sum := sha256.Sum256([]byte(beforeText))
+		preHash = hex.EncodeToString(sum[:16])
+	}
+	postSum := sha256.Sum256([]byte(afterText))
+	postHash := hex.EncodeToString(postSum[:16])
+
+	added, removed := diffLineCounts(beforeText, afterText)
+	_ = s.engine.UpsertTurnSnapshot(core.TurnSnapshotRecord{
+		TurnID:       turn,
+		ThreadID:     s.engine.SessionID,
+		CrewID:       crew,
+		RelPath:      relPath,
+		State:        state,
+		PreHash:      preHash,
+		PostHash:     postHash,
+		LinesAdded:   added,
+		LinesRemoved: removed,
+	})
+}
+
+func diffLineCounts(before, after string) (added, removed int) {
+	bLines := 0
+	if before != "" {
+		bLines = strings.Count(before, "\n") + 1
+	}
+	aLines := 0
+	if after != "" {
+		aLines = strings.Count(after, "\n") + 1
+	}
+	if aLines >= bLines {
+		return aLines - bLines, 0
+	}
+	return 0, bLines - aLines
+}
+
+func clipGrepLine(text string, maxRunes int) string {
+	if maxRunes <= 0 || len(text) <= maxRunes {
+		return text
+	}
+	runes := []rune(text)
+	if len(runes) <= maxRunes {
+		return text
+	}
+	return string(runes[:maxRunes-1]) + "…"
 }
 
 func (s *Server) activeSnapshotContext() (*snapshot.Store, string, string) {
@@ -652,6 +720,31 @@ func (s *Server) handleToolsList(req *Request) *Response {
 			},
 		},
 		{
+			Name:        "code_lookup",
+			Description: "Search indexed workspace code symbols (functions, types, classes, structs, methods) via .tether/cache.db FTS5 without scanning full files.",
+			InputSchema: InputSchema{
+				Type: "object",
+				Properties: map[string]Property{
+					"query": {Type: "string", Description: "Symbol name or signature keywords"},
+					"path":  {Type: "string", Description: "Optional relative file or directory prefix filter"},
+					"kind":  {Type: "string", Description: "Optional symbol kind filter (func, method, struct, interface, type, class, const, var)"},
+					"limit": {Type: "integer", Description: "Max matches (default 20, max 50)"},
+				},
+				Required: []string{"query"},
+			},
+		},
+		{
+			Name:        "file_outline",
+			Description: "Return a compact line-numbered symbol outline for one workspace file so you can jump directly to targeted start_line/end_line ranges with read_file.",
+			InputSchema: InputSchema{
+				Type: "object",
+				Properties: map[string]Property{
+					"path": {Type: "string", Description: "Relative file path inside workspace"},
+				},
+				Required: []string{"path"},
+			},
+		},
+		{
 			Name:        "todo_manage",
 			Description: "Manage session todos (add, list, complete, remove).",
 			InputSchema: InputSchema{
@@ -751,6 +844,10 @@ func (s *Server) CallTool(name string, args json.RawMessage) (string, bool) {
 		return s.toolGrep(args)
 	case "kb_search":
 		return s.toolKBSearch(args)
+	case "code_lookup":
+		return s.toolCodeLookup(args)
+	case "file_outline":
+		return s.toolFileOutline(args)
 	case "todo_manage":
 		return s.toolTodoManage(args)
 	case "mode_set":
@@ -1129,21 +1226,44 @@ func (s *Server) toolReadFile(args json.RawMessage) (string, bool) {
 		return fmt.Sprintf("invalid line range %d-%d (file has %d lines)", start, end, len(lines)), true
 	}
 
+	const (
+		defaultUnrangedSoftLimit = 16 * 1024
+		defaultUnrangedHeadBytes = 12 * 1024
+	)
+	unranged := params.StartLine <= 0 && params.EndLine <= 0
+	outputLimit := maxReadOutputLen
+	useOutlineCutoff := unranged && len(content) > defaultUnrangedSoftLimit
+	if useOutlineCutoff {
+		outputLimit = defaultUnrangedHeadBytes
+	}
+
 	var b strings.Builder
+	truncatedAtLine := 0
 	for i := start - 1; i < end; i++ {
 		line := fmt.Sprintf("%d: %s\n", i+1, lines[i])
-		if b.Len()+len(line) > maxReadOutputLen {
+		if b.Len()+len(line) > outputLimit {
+			truncatedAtLine = i
 			if b.Len() == 0 {
-				limit := maxReadOutputLen - len("\n... [line truncated at 32KB]\n")
+				limit := outputLimit - len("\n... [line truncated at 32KB]\n")
 				prefix := truncateUTF8(line, limit)
 				b.WriteString(prefix)
 				b.WriteString("\n... [line truncated at 32KB]\n")
+			} else if useOutlineCutoff {
+				b.WriteString(fmt.Sprintf("... [file >16KB: showing lines 1-%d of %d (~12KB). Use read_file(path=%q, start_line=..., end_line=...) for targeted sections]\n", truncatedAtLine, len(lines), d.RelPath))
 			} else {
 				b.WriteString("... [truncated at 32KB]\n")
 			}
 			break
 		}
 		b.WriteString(line)
+	}
+	if useOutlineCutoff && truncatedAtLine > 0 {
+		var cacheDB = s.cacheDB()
+		if outline := repomap.ExtractFileOutline(s.workspace(), d.RelPath, cacheDB, s.mountEngine(), 2400); outline != "" {
+			b.WriteString("\n[Symbol Outline for " + d.RelPath + "]:\n")
+			b.WriteString(outline)
+			b.WriteByte('\n')
+		}
 	}
 	s.resetEditMisses(d.CanonicalPath)
 	return b.String(), false
@@ -1194,6 +1314,7 @@ func (s *Server) execWriteFile(m *mutation) (string, bool) {
 	s.resetEditMisses(m.canonPath)
 	if s.engine != nil {
 		_ = s.engine.IndexFile(m.canonPath)
+		s.recordSnapshotTelemetry(m.relPath, m.canonPath, "modified", "", m.content)
 	}
 	return fmt.Sprintf("wrote %d bytes to %s%s", len(m.content), m.relPath, s.autoVerify(m.canonPath)), false
 }
@@ -1235,6 +1356,7 @@ func (s *Server) execEditFile(m *mutation) (string, bool) {
 	s.resetEditMisses(m.canonPath)
 	if s.engine != nil {
 		_ = s.engine.IndexFile(m.canonPath)
+		s.recordSnapshotTelemetry(m.relPath, m.canonPath, "modified", string(data), updated)
 	}
 	return fmt.Sprintf("edited %s (match:%s)%s", m.relPath, tier, s.autoVerify(m.canonPath)), false
 }
@@ -1380,9 +1502,15 @@ func (s *Server) toolGrep(args json.RawMessage) (string, bool) {
 		return reason, true
 	}
 
-	const maxLines = 100
+	const (
+		maxLines           = 100
+		maxGrepLineRunes   = 240
+		maxGrepOutputBytes = 10 * 1024
+	)
 	var outLines []string
+	totalBytes := 0
 	truncated := false
+	truncatedByBytes := false
 
 	scanFile := func(canonPath, relPath string) {
 		if truncated {
@@ -1423,7 +1551,15 @@ func (s *Server) toolGrep(args json.RawMessage) (string, bool) {
 				matched = matcher.MatchString(text)
 			}
 			if matched {
-				outLines = append(outLines, fmt.Sprintf("%s:%d: %s", relPath, lineNo, text))
+				clipped := clipGrepLine(text, maxGrepLineRunes)
+				formatted := fmt.Sprintf("%s:%d: %s", relPath, lineNo, clipped)
+				if totalBytes+len(formatted)+1 > maxGrepOutputBytes && len(outLines) > 0 {
+					truncated = true
+					truncatedByBytes = true
+					return
+				}
+				outLines = append(outLines, formatted)
+				totalBytes += len(formatted) + 1
 				if len(outLines) >= maxLines {
 					truncated = true
 					return
@@ -1446,9 +1582,78 @@ func (s *Server) toolGrep(args json.RawMessage) (string, bool) {
 	}
 	res := strings.Join(outLines, "\n")
 	if truncated {
-		res += fmt.Sprintf("\n... (truncated at %d matches)", maxLines)
+		if truncatedByBytes {
+			res += fmt.Sprintf("\n... (truncated at %d bytes / %d matches; narrow path or glob)", maxGrepOutputBytes, len(outLines))
+		} else {
+			res += fmt.Sprintf("\n... (truncated at %d matches)", maxLines)
+		}
 	}
 	return res, false
+}
+
+func (s *Server) toolCodeLookup(args json.RawMessage) (string, bool) {
+	var params struct {
+		Query string `json:"query"`
+		Path  string `json:"path"`
+		Kind  string `json:"kind"`
+		Limit int    `json:"limit"`
+	}
+	if err := json.Unmarshal(args, &params); err != nil || strings.TrimSpace(params.Query) == "" {
+		return "invalid params: query required", true
+	}
+	var cacheDB *sql.DB
+	if s.engine != nil {
+		cacheDB = s.engine.CacheDB()
+	}
+	builder := repomap.NewBuilder(s.workspace(), cacheDB, s.mountEngine())
+	matches, err := builder.LookupSymbols(params.Query, params.Path, params.Kind, params.Limit)
+	if err != nil {
+		return err.Error(), true
+	}
+	if len(matches) == 0 {
+		return "no matching symbols found", false
+	}
+	var b strings.Builder
+	for _, m := range matches {
+		sig := strings.TrimSpace(m.Signature)
+		if sig == "" {
+			sig = m.Name
+		}
+		if len(sig) > 140 {
+			sig = sig[:139] + "…"
+		}
+		fmt.Fprintf(&b, "%s:%d [%s] %s\n", m.RelPath, m.StartLine, m.Kind, sig)
+	}
+	return strings.TrimRight(b.String(), "\n"), false
+}
+
+func (s *Server) toolFileOutline(args json.RawMessage) (string, bool) {
+	var params struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal(args, &params); err != nil || strings.TrimSpace(params.Path) == "" {
+		return "invalid params: path required", true
+	}
+	mountEng := s.mountEngine()
+	dec := mountEng.AuthorizePath(params.Path, mount.OpRead, s.mode())
+	if !dec.Allowed {
+		return dec.Reason, true
+	}
+	if dec.IsDir {
+		return fmt.Sprintf("error: %s is a directory; pass a file path", dec.RelPath), true
+	}
+	if _, err := os.Stat(dec.CanonicalPath); err != nil {
+		return fmt.Sprintf("stat %s: %v", dec.RelPath, err), true
+	}
+	var cacheDB *sql.DB
+	if s.engine != nil {
+		cacheDB = s.engine.CacheDB()
+	}
+	outline := repomap.ExtractFileOutline(s.workspace(), dec.RelPath, cacheDB, mountEng, 4096)
+	if outline == "" {
+		return fmt.Sprintf("no indexed symbols found for %s (use read_file with start_line/end_line)", dec.RelPath), false
+	}
+	return fmt.Sprintf("[Symbol Outline for %s]:\n%s", dec.RelPath, outline), false
 }
 
 func (s *Server) resolveSearchRoot(rawPath string, mountEng *mount.Engine) (canonRoot, relPrefix, errReason string) {

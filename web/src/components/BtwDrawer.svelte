@@ -1,16 +1,95 @@
 <script lang="ts">
+  import { apiFetch } from '../lib/api';
   import { applyMentionReplacement, filterMountFiles, parseComposerTrigger } from '../lib/autocomplete';
   import { renderMarkdown } from '../lib/markdown';
+  import { buildOffsetQuery } from '../lib/pagination';
   import { app } from '../lib/store.svelte';
+  import type { MountedFileView, MountsListResponse } from '../lib/types';
   import MentionMenu from './shared/MentionMenu.svelte';
   import EmptyState from './ui/EmptyState.svelte';
 
   let question = $state('');
-  let pinTopic = $state('architecture');
+  let pinTopics = $state<Record<string, string>>({});
+  let pinSummaries = $state<Record<string, string>>({});
+  let busyEntryId = $state<string | null>(null);
   let mentionQuery = $state<string | null>(null);
   let mentionIdx = $state(0);
+  let remoteMentionFiles = $state<MountedFileView[] | null>(null);
 
-  const fileMatches = $derived(mentionQuery !== null ? filterMountFiles(app.mounts?.files, mentionQuery, 8) : []);
+  function topicFor(id: string): string {
+    return pinTopics[id] ?? 'architecture';
+  }
+
+  function defaultDecisionSummary(answer: string): string {
+    const clean = answer
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/[`*_#>\[\]()]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (clean.length <= 160) return clean;
+    const cut = clean.slice(0, 157);
+    const space = cut.lastIndexOf(' ');
+    return (space > 80 ? cut.slice(0, space) : cut) + '…';
+  }
+
+  function summaryFor(id: string, answer: string): string {
+    return pinSummaries[id] ?? defaultDecisionSummary(answer);
+  }
+
+  async function handlePromote(id: string, q: string, a: string) {
+    if (busyEntryId !== null) return;
+    busyEntryId = id;
+    try {
+      await app.promoteBtw(q, a);
+    } finally {
+      busyEntryId = null;
+    }
+  }
+
+  async function handlePin(id: string, q: string, a: string) {
+    if (busyEntryId !== null) return;
+    busyEntryId = id;
+    try {
+      const summary = summaryFor(id, a).trim() || defaultDecisionSummary(a);
+      await app.pinBtw(topicFor(id), summary, q);
+    } finally {
+      busyEntryId = null;
+    }
+  }
+
+  const fileMatches = $derived.by(() => {
+    if (mentionQuery === null) return [];
+    if (remoteMentionFiles !== null) return filterMountFiles(remoteMentionFiles, mentionQuery, 8);
+    return filterMountFiles(app.mounts?.files, mentionQuery, 8);
+  });
+
+  $effect(() => {
+    const q = mentionQuery;
+    if (q === null) {
+      remoteMentionFiles = null;
+      return;
+    }
+    if (!app.mountsFilesPage.has_more && q.trim() === '') {
+      remoteMentionFiles = null;
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      const qs = buildOffsetQuery({
+        limit: 20,
+        offset: 0,
+        extra: { scope: 'mounted', q: q.trim() || undefined },
+      });
+      const res = await apiFetch<MountsListResponse>(`/api/v1/mounts${qs}`).catch(() => null);
+      if (!cancelled && res) {
+        remoteMentionFiles = res.files ?? [];
+      }
+    }, 120);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  });
 
   function updateMention(val: string) {
     const trig = parseComposerTrigger(val, false);
@@ -66,11 +145,40 @@
             {:else}
               <div class="md-body btw-a">{@html renderMarkdown(entry.answer)}</div>
               <div class="btw-actions">
-                <button type="button" class="btn btn-sm btn-crew" onclick={() => app.promoteBtw(entry.question, entry.answer)}>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-crew"
+                  disabled={busyEntryId !== null}
+                  onclick={() => handlePromote(entry.id, entry.question, entry.answer)}
+                >
                   Promote to Main
                 </button>
-                <input class="input topic-in" type="text" aria-label="Decision topic" bind:value={pinTopic} placeholder="Topic" />
-                <button type="button" class="btn btn-sm btn-warn" onclick={() => app.pinBtw(pinTopic, entry.answer, entry.question)}>
+                <input
+                  class="input topic-in"
+                  type="text"
+                  aria-label="Decision topic"
+                  value={topicFor(entry.id)}
+                  oninput={(e) => {
+                    pinTopics = { ...pinTopics, [entry.id]: (e.currentTarget as HTMLInputElement).value };
+                  }}
+                  placeholder="Topic"
+                />
+                <input
+                  class="input summary-in"
+                  type="text"
+                  aria-label="Decision summary"
+                  value={summaryFor(entry.id, entry.answer)}
+                  oninput={(e) => {
+                    pinSummaries = { ...pinSummaries, [entry.id]: (e.currentTarget as HTMLInputElement).value };
+                  }}
+                  placeholder="Concise decision note…"
+                />
+                <button
+                  type="button"
+                  class="btn btn-sm btn-warn"
+                  disabled={busyEntryId !== null}
+                  onclick={() => handlePin(entry.id, entry.question, entry.answer)}
+                >
                   Pin as Decision
                 </button>
               </div>
@@ -90,13 +198,13 @@
         />
       {/if}
       <div class="btw-input-row">
-        <input
-          class="input"
-          type="text"
+        <textarea
+          class="textarea btw-textarea"
+          rows={2}
           aria-label="Ask side question"
-          placeholder="Ask /btw (supports @file)…"
+          placeholder="Ask /btw (supports @file, Shift+Enter for newline)…"
           bind:value={question}
-          oninput={(e) => updateMention((e.currentTarget as HTMLInputElement).value)}
+          oninput={(e) => updateMention((e.currentTarget as HTMLTextAreaElement).value)}
           onkeydown={(e) => {
             if (e.key === 'Escape') {
               e.preventDefault();
@@ -112,16 +220,23 @@
               if (e.key === 'ArrowDown') {
                 e.preventDefault();
                 mentionIdx = (mentionIdx + 1) % fileMatches.length;
+                return;
               } else if (e.key === 'ArrowUp') {
                 e.preventDefault();
                 mentionIdx = (mentionIdx - 1 + fileMatches.length) % fileMatches.length;
-              } else if (e.key === 'Tab') {
+                return;
+              } else if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
                 e.preventDefault();
                 insertMention(fileMatches[mentionIdx].rel_path);
+                return;
               }
             }
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              void submit(e);
+            }
           }}
-        />
+        ></textarea>
         <button class="btn btn-warn" type="submit" disabled={app.btwBusy || !question.trim()}>
           {app.btwBusy ? 'Asking…' : 'Ask'}
         </button>
@@ -216,9 +331,24 @@
   }
 
   .topic-in {
-    width: 100px;
+    width: 96px;
     padding: 3px 6px;
     font-size: 12px;
+  }
+
+  .summary-in {
+    flex: 1 1 160px;
+    min-width: 120px;
+    padding: 3px 6px;
+    font-size: 12px;
+  }
+
+  .btw-textarea {
+    resize: vertical;
+    min-height: 44px;
+    max-height: 110px;
+    padding: 6px 8px;
+    font-size: 12.5px;
   }
 
   .btw-form {

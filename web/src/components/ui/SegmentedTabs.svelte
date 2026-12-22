@@ -101,11 +101,13 @@
   }
 
   :global([data-theme="latte"]) .ui-seg-btn.active.rw {
-    background: rgba(30, 126, 52, 0.14);
+    background: var(--bg-surface);
+    box-shadow: inset 0 0 0 1px rgba(21, 97, 39, 0.35);
   }
 
   :global([data-theme="latte"]) .ui-seg-btn.active.plan {
-    background: rgba(180, 83, 9, 0.14);
+    background: var(--bg-surface);
+    box-shadow: inset 0 0 0 1px rgba(146, 64, 14, 0.35);
   }
 
   :global([data-theme="latte"]) .ui-seg-btn.active.crew {

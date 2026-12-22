@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/crossparties/tether/internal/pagination"
 )
 
 // CrewSession represents a persisted Crew worker session inside crew_sessions.
@@ -154,6 +156,80 @@ func (e *Engine) ListCrewSessions(parentThreadID string) ([]CrewSession, error) 
 	return out, nil
 }
 
+// ListCrewSessionsPage returns offset-paginated crew sessions ordered newest-first.
+func (e *Engine) ListCrewSessionsPage(parentThreadID string, req pagination.OffsetRequest) (pagination.OffsetPage[CrewSession], error) {
+	if e == nil || e.readDB == nil {
+		return pagination.OffsetPage[CrewSession]{}, fmt.Errorf("engine is closed")
+	}
+	req = pagination.NormalizeOffsetRequest(req, 20, 200)
+	parent := strings.TrimSpace(parentThreadID)
+
+	var total int
+	var rows *sql.Rows
+	var err error
+	if parent != "" {
+		if err = e.readDB.QueryRow(`SELECT COUNT(*) FROM crew_sessions WHERE parent_thread_id = ?`, parent).Scan(&total); err != nil {
+			return pagination.OffsetPage[CrewSession]{}, err
+		}
+		rows, err = e.readDB.Query(`
+			SELECT id, parent_thread_id, name, skill_name, purpose_category,
+			       status, lease_files_json, lease_expires_at, summary,
+			       COALESCE(created_at, ''), closed_at
+			FROM crew_sessions
+			WHERE parent_thread_id = ?
+			ORDER BY created_at DESC, rowid DESC
+			LIMIT ? OFFSET ?
+		`, parent, req.Limit, req.Offset)
+	} else {
+		if err = e.readDB.QueryRow(`SELECT COUNT(*) FROM crew_sessions`).Scan(&total); err != nil {
+			return pagination.OffsetPage[CrewSession]{}, err
+		}
+		rows, err = e.readDB.Query(`
+			SELECT id, parent_thread_id, name, skill_name, purpose_category,
+			       status, lease_files_json, lease_expires_at, summary,
+			       COALESCE(created_at, ''), closed_at
+			FROM crew_sessions
+			ORDER BY created_at DESC, rowid DESC
+			LIMIT ? OFFSET ?
+		`, req.Limit, req.Offset)
+	}
+	if err != nil {
+		return pagination.OffsetPage[CrewSession]{}, err
+	}
+	defer rows.Close()
+
+	out := make([]CrewSession, 0)
+	for rows.Next() {
+		var cs CrewSession
+		var leaseJSON string
+		var expStr, closedStr sql.NullString
+		if err := rows.Scan(
+			&cs.ID, &cs.ParentThreadID, &cs.Name, &cs.SkillName, &cs.PurposeCategory,
+			&cs.Status, &leaseJSON, &expStr, &cs.Summary,
+			&cs.CreatedAt, &closedStr,
+		); err != nil {
+			return pagination.OffsetPage[CrewSession]{}, err
+		}
+		cs.LeaseFiles = decodeLeaseFilesJSON(leaseJSON)
+		if expStr.Valid && expStr.String != "" {
+			if t, perr := parseSQLiteTime(expStr.String); perr == nil {
+				cs.LeaseExpiresAt = t
+			}
+		}
+		if closedStr.Valid {
+			cs.ClosedAt = closedStr.String
+		}
+		out = append(out, cs)
+	}
+	if err := rows.Err(); err != nil {
+		return pagination.OffsetPage[CrewSession]{}, err
+	}
+	return pagination.OffsetPage[CrewSession]{
+		Items: out,
+		Meta:  pagination.NewOffsetMeta(total, req.Limit, req.Offset, len(out)),
+	}, nil
+}
+
 // CloseCrewSession marks a crew session closed/aborted, stores summary, and clears any active leases.
 func (e *Engine) CloseCrewSession(crewID, status, summary string) error {
 	if e == nil || e.writeDB == nil {
@@ -162,7 +238,13 @@ func (e *Engine) CloseCrewSession(crewID, status, summary string) error {
 	if strings.TrimSpace(status) == "" {
 		status = "closed"
 	}
-	_, err := e.writeDB.Exec(`
+	cid := strings.TrimSpace(crewID)
+	tx, err := e.writeDB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`
 		UPDATE crew_sessions
 		SET status = ?,
 		    summary = CASE WHEN ? <> '' THEN ? ELSE summary END,
@@ -170,8 +252,11 @@ func (e *Engine) CloseCrewSession(crewID, status, summary string) error {
 		    lease_expires_at = NULL,
 		    closed_at = CURRENT_TIMESTAMP
 		WHERE id = ?
-	`, status, summary, summary, strings.TrimSpace(crewID))
-	return err
+	`, status, summary, summary, cid); err != nil {
+		return err
+	}
+	_, _ = tx.Exec(`DELETE FROM crew_leases WHERE crew_id = ?`, cid)
+	return tx.Commit()
 }
 
 func encodeLeaseFilesJSON(files []string) string {

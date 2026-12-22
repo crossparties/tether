@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"time"
 
 	tetherctx "github.com/crossparties/tether/internal/context"
 	"github.com/crossparties/tether/internal/core"
@@ -38,6 +37,42 @@ func SupportsCacheControl(provider, baseURL, model string) bool {
 
 type wireCacheControl struct {
 	Type string `json:"type"`
+	TTL  string `json:"ttl,omitempty"`
+}
+
+// SupportsPromptCacheKey reports whether the target provider accepts OpenAI's
+// prompt_cache_key routing-affinity field. Strict allowlist avoids HTTP 400
+// unknown-field rejections on DeepSeek, Groq, Ollama, Anthropic, and custom relays.
+func SupportsPromptCacheKey(provider, baseURL string) bool {
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	base := strings.ToLower(strings.TrimSpace(baseURL))
+	if prov == "openai" && (base == "" || strings.Contains(base, "api.openai.com") || strings.HasPrefix(base, "http://127.0.0.1") || strings.HasPrefix(base, "http://localhost")) {
+		return true
+	}
+	return strings.Contains(base, "api.openai.com")
+}
+
+// BuildPromptCacheKey computes a deterministic, ASCII-safe cache affinity key
+// scoped to (workspace, threadID) so parallel workspaces sharing 1 API key
+// route to consistent provider cache nodes.
+func BuildPromptCacheKey(workspace, threadID string) string {
+	ws := strings.TrimSpace(workspace)
+	tid := strings.TrimSpace(threadID)
+	if ws == "" && tid == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("tether:" + ws + "|" + tid))
+	return "tether-" + hex.EncodeToString(sum[:12])
+}
+
+func normalizeAnthropicCacheTTL(ttl string) string {
+	switch strings.ToLower(strings.TrimSpace(ttl)) {
+	case "1h":
+		return "1h"
+	default:
+		// Empty omits the field so Anthropic defaults to 5m ephemeral without extra write cost.
+		return ""
+	}
 }
 
 type wireContentBlock struct {
@@ -56,9 +91,14 @@ type wireMessage struct {
 }
 
 func buildWireMessages(messages []chatMessage, useCacheControl bool) any {
+	return buildWireMessagesWithTTL(messages, useCacheControl, "")
+}
+
+func buildWireMessagesWithTTL(messages []chatMessage, useCacheControl bool, cacheTTL string) any {
 	if !useCacheControl {
 		return messages
 	}
+	effTTL := normalizeAnthropicCacheTTL(cacheTTL)
 	bpIdx := -1
 	if len(messages) >= 3 {
 		for i := len(messages) - 2; i >= 1; i-- {
@@ -84,7 +124,7 @@ func buildWireMessages(messages []chatMessage, useCacheControl bool) any {
 				Text: m.Content,
 			}
 			if i == 0 || i == bpIdx {
-				block.CacheControl = &wireCacheControl{Type: "ephemeral"}
+				block.CacheControl = &wireCacheControl{Type: "ephemeral", TTL: effTTL}
 			}
 			wm.Content = []wireContentBlock{block}
 		}
@@ -98,11 +138,22 @@ func buildWireMessages(messages []chatMessage, useCacheControl bool) any {
 func (r *Runner) buildFrozenTier0to3Head() (string, map[string]bool) {
 	var b strings.Builder
 
-	// Tier 0: Immutable base instructions & substrate protocol.
-	b.WriteString("You are Tether, a local-first autonomous coding agent. Be concise, direct, and technical. Avoid filler.\n\n")
+	// Tier 0: Immutable base instructions, runtime identity & substrate protocol.
+	ver := strings.TrimSpace(r.cfg.Version)
+	if ver == "" {
+		ver = core.AppVersion
+	}
+	runtimeLabel := strings.TrimSpace(r.cfg.Runtime)
+	if runtimeLabel == "" {
+		runtimeLabel = "cli"
+	}
+	fmt.Fprintf(&b, "You are Tether v%s (runtime: %s), a local-first autonomous coding agent. Be concise, direct, and technical. Avoid filler.\n\n", ver, runtimeLabel)
 	b.WriteString("## Tier 0: Tether Substrate Protocol\n")
+	b.WriteString("- You already know your own identity and version above; never invoke the `tether` CLI recursively via `run_command` to inspect yourself or mutate the active session.\n")
 	b.WriteString("- Never use shell/python commands to read or mutate .tether/session.db or .tether/cache.db.\n")
-	b.WriteString("- Always use Tether core tools (`read_file`, `write_file`, `edit_file`, `glob`, `grep`, `run_command`, `kb_search`, `todo_manage`, `mode_set`, `decision_add`).\n")
+	b.WriteString("- Use Tether core tools (`read_file`, `write_file`, `edit_file`, `glob`, `grep`, `code_lookup`, `file_outline`, `run_command`, `kb_search`, `todo_manage`, `mode_set`, `decision_add`) and any enabled external `mcp_*` tools when requested by the user or by user-defined rules/decisions.\n")
+	b.WriteString("- Prefer `code_lookup` and `file_outline` + ranged `read_file(start_line, end_line)` over reading entire large files or repeated greps.\n")
+	b.WriteString("- For analysis/audit tasks: read key files or symbol ranges once (avoid repeated micro-greps on the same file) and synthesize your answer as soon as core evidence is gathered rather than exhaustively scanning every file.\n")
 	b.WriteString("- Dynamic mode transitions, updated todos, undo notices, and focused symbol deltas arrive in per-turn tail reminders.\n")
 
 	if r.engine == nil {
@@ -184,7 +235,7 @@ func (r *Runner) ensureFrozenHead() (string, []openAITool) {
 
 	var extTools []mcp.ExternalTool
 	if needTools && extMgr != nil && (depth == 0 || sameProv || roCrew) {
-		connCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		connCtx, cancel := context.WithTimeout(context.Background(), defaultMCPResyncTimeout)
 		extTools, _ = extMgr.ListEnabledTools(connCtx)
 		cancel()
 	}
@@ -242,22 +293,16 @@ func (r *Runner) buildSessionToolsLocked(extTools []mcp.ExternalTool) ([]openAIT
 
 	switch {
 	case r.readOnlyCrew:
-		allowed := map[string]bool{"read_file": true, "glob": true, "grep": true, "kb_search": true}
 		for _, t := range mcpTools {
-			if allowed[t.Name] {
+			if isStaticReadOnlyTool(t.Name) {
 				selected = append(selected, toOpenAITool(t))
 			}
 		}
 		addExt(true)
 	case r.depth >= 1 && !r.sameProviderCrew:
 		// Mode 2 (Different-Provider Crew): focused core toolset without crew_* or mode/todo bloat.
-		allowed := map[string]bool{
-			"read_file": true, "write_file": true, "edit_file": true,
-			"glob": true, "grep": true, "run_command": true,
-			"kb_search": true, "decision_add": true,
-		}
 		for _, t := range mcpTools {
-			if allowed[t.Name] {
+			if isDiffProvCrewTool(t.Name) {
 				selected = append(selected, toOpenAITool(t))
 			}
 		}
@@ -305,8 +350,11 @@ func (r *Runner) QueueTailNotice(notice string) {
 		return
 	}
 	r.mu.Lock()
-	r.pendingTailNotices = append(r.pendingTailNotices, notice)
+	if len(r.pendingTailNotices) == 0 || r.pendingTailNotices[len(r.pendingTailNotices)-1] != notice {
+		r.pendingTailNotices = append(r.pendingTailNotices, notice)
+	}
 	r.mu.Unlock()
+	r.persistRuntimeState(0)
 }
 
 type stagedTurnDelta struct {
@@ -407,7 +455,6 @@ func (r *Runner) prepareTurnUserContent(prompt string) (string, stagedTurnDelta)
 
 func (r *Runner) commitTurnDelta(staged stagedTurnDelta) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if len(staged.stagedHashes) > 0 {
 		if r.activeFileHashes == nil {
 			r.activeFileHashes = make(map[string]string, len(staged.stagedHashes))
@@ -429,6 +476,8 @@ func (r *Runner) commitTurnDelta(staged stagedTurnDelta) {
 			r.pendingTailNotices = append([]string(nil), r.pendingTailNotices[staged.consumedNotice:]...)
 		}
 	}
+	r.mu.Unlock()
+	r.persistRuntimeState(0)
 }
 
 func extractAtMentionPaths(prompt string) []string {

@@ -3,6 +3,7 @@ package harness
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -296,11 +297,27 @@ func (r *Runner) CreateCrew(ctx context.Context, req CrewCreateRequest) (CrewCre
 		readOnlyCrew:         readOnly,
 		extMCP:               mainExtMCP,
 		keyPool:              crewKeyPool,
+		keyGate:              r.KeyGate(),
 		pinnedKeyID:          crewPinned,
 		usageTracker:         tracker,
 		lastUserActivity:     time.Now(),
 		baselineRepoMapFiles: mainBaselineCov,
 		onEvent: func(kind, detail string) {
+			if kind == "turn.activity" {
+				var act TurnActivity
+				if json.Unmarshal([]byte(detail), &act) == nil {
+					r.emitCrewJSONEvent("crew.activity", map[string]any{
+						"crew_id":          crewID,
+						"name":             name,
+						"phase":            act.Phase,
+						"detail":           act.Detail,
+						"tool":             act.Tool,
+						"started_at":       act.StartedAt,
+						"last_activity_at": act.LastActivityAt,
+					})
+				}
+				return
+			}
 			r.notifyEvent(kind, detail)
 		},
 	}
@@ -404,6 +421,10 @@ func (r *Runner) MessageCrew(ctx context.Context, crewID, message string) (strin
 
 	out, err := r.runCrewTurnSafely(ctx, h, message)
 	if err != nil {
+		var se *StuckError
+		if errors.As(err, &se) {
+			_ = r.abortCrew(h, err.Error())
+		}
 		return "", err
 	}
 	return out, nil

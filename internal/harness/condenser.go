@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	defaultCondenseRatio     = 0.72
-	defaultCondenseMaxEvents = 40
-	defaultCondenseKeepTail  = 4
+	defaultCondenseRatio         = 0.72
+	defaultCondenseMaxEvents     = 160
+	defaultCondenseEventMinRatio = 0.35
+	defaultCondenseKeepTail      = 4
 )
 
 // CondenserConfig controls EpisodicCondenser's dual-threshold triggers.
@@ -22,6 +23,7 @@ type CondenserConfig struct {
 	ContextWindowTokens int
 	ThresholdRatio      float64
 	MaxEvents           int
+	ExplicitMaxEvents   bool
 	KeepTailMessages    int
 }
 
@@ -68,10 +70,12 @@ func (r *Runner) condenserConfig() CondenserConfig {
 	}
 	if cfgMaxEv > 0 {
 		cc.MaxEvents = cfgMaxEv
+		cc.ExplicitMaxEvents = true
 	} else if eng != nil {
 		if v, err := eng.GetProjectSetting("condense_max_events"); err == nil && v != "" {
 			if n, perr := strconv.Atoi(v); perr == nil && n > 0 {
 				cc.MaxEvents = n
+				cc.ExplicitMaxEvents = true
 			}
 		}
 	}
@@ -108,14 +112,17 @@ func (r *Runner) ShouldCondense(messages []chatMessage) (bool, string) {
 		return true, fmt.Sprintf("estimated_tokens=%d >= %.2f*%d (%d)", estTokens, cc.ThresholdRatio, cc.ContextWindowTokens, tokLimit)
 	}
 	if cc.MaxEvents > 0 && eventCount >= cc.MaxEvents {
-		return true, fmt.Sprintf("event_count=%d >= max_events=%d", eventCount, cc.MaxEvents)
+		minTokForEvent := int(float64(cc.ContextWindowTokens) * defaultCondenseEventMinRatio)
+		if cc.ExplicitMaxEvents || minTokForEvent <= 0 || estTokens >= minTokForEvent {
+			return true, fmt.Sprintf("event_count=%d >= max_events=%d", eventCount, cc.MaxEvents)
+		}
 	}
 	return false, ""
 }
 
 // ShouldCondenseMidTurn checks whether an active multi-step turn needs mid-turn
-// condensation. Unlike between-turn ShouldCondense, it avoids wiping out an active
-// investigation every 40 raw tool messages (~10 steps) when token pressure is still low.
+// condensation. Token pressure (72%) is the primary trigger; the event-count safety
+// net avoids wiping out active investigations and KV-cache prefixes while token pressure is low.
 func (r *Runner) ShouldCondenseMidTurn(messages []chatMessage) (bool, string) {
 	if len(messages) <= 2 {
 		return false, ""
@@ -130,9 +137,12 @@ func (r *Runner) ShouldCondenseMidTurn(messages []chatMessage) (bool, string) {
 	if tokLimit > 0 && estTokens >= tokLimit {
 		return true, fmt.Sprintf("estimated_tokens=%d >= %.2f*%d (%d)", estTokens, cc.ThresholdRatio, cc.ContextWindowTokens, tokLimit)
 	}
-	midTurnMaxEvents := max(cc.MaxEvents*3, 120)
+	midTurnMaxEvents := max(cc.MaxEvents*2, 240)
 	if cc.MaxEvents > 0 && eventCount >= midTurnMaxEvents {
-		return true, fmt.Sprintf("event_count=%d >= mid_turn_max_events=%d", eventCount, midTurnMaxEvents)
+		minTokForEvent := int(float64(cc.ContextWindowTokens) * defaultCondenseEventMinRatio)
+		if cc.ExplicitMaxEvents || minTokForEvent <= 0 || estTokens >= minTokForEvent {
+			return true, fmt.Sprintf("event_count=%d >= mid_turn_max_events=%d", eventCount, midTurnMaxEvents)
+		}
 	}
 	return false, ""
 }
@@ -209,16 +219,21 @@ func (r *Runner) condenseMessagesWithOptions(ctx context.Context, messages []cha
 	if !tailHasUser {
 		for i := len(oldSpan) - 1; i >= 0; i-- {
 			if oldSpan[i].Role == "user" && !isEpisodicSummaryMsg(oldSpan[i]) && strings.TrimSpace(oldSpan[i].Content) != "" {
-				activeGoalHeader = "Active User Request (still in progress — complete this and answer the user):\n" +
+				activeGoalHeader = "Active User Request (check the summary below; do NOT re-read already inspected files — synthesize and answer directly if findings are sufficient):\n" +
 					clipTextRunes(strings.TrimSpace(oldSpan[i].Content), 500) + "\n\n"
 				break
 			}
 		}
 	}
 
+	var inspectedFooter string
+	if inspected := collectInspectedFiles(oldSpan); len(inspected) > 0 {
+		inspectedFooter = "\n\nAlready Inspected Files (verified — do NOT re-read unless modified): " + strings.Join(inspected, ", ")
+	}
+
 	summaryMsg := chatMessage{
 		Role:    "user",
-		Content: "[Episodic Condensation Summary]\n" + activeGoalHeader + summary,
+		Content: "[Episodic Condensation Summary]\n" + activeGoalHeader + summary + inspectedFooter,
 	}
 	out := make([]chatMessage, 0, 2+len(tailSpan))
 	out = append(out, head, summaryMsg)
@@ -227,13 +242,18 @@ func (r *Runner) condenseMessagesWithOptions(ctx context.Context, messages []cha
 	// Persist exactly one authoritative condensation checkpoint BEFORE returning.
 	// On pre-turn condensation (before userMsg is persisted), exclude the trailing
 	// unpersisted userMsg so LoadThread replays it from its subsequent event without duplication.
-	checkpointHistory := out
-	if excludeTrailingFromCheckpoint && len(out) > 2 {
-		checkpointHistory = out[:len(out)-1]
+	checkpointHistory := compactCheckpointTailToolBlobs(out)
+	if excludeTrailingFromCheckpoint && len(checkpointHistory) > 2 {
+		checkpointHistory = checkpointHistory[:len(checkpointHistory)-1]
 	}
-	if err := r.persistCondensationCheckpoint(checkpointHistory, summary, reason, len(oldSpan)); err != nil {
+	if err := r.persistCondensationCheckpoint(checkpointHistory, clipTextRunes(summary, 600), reason, len(oldSpan)); err != nil {
 		return messages, CondenseResult{}, fmt.Errorf("persist condensation event: %w", err)
 	}
+
+	r.mu.Lock()
+	r.condenseEpoch++
+	r.mu.Unlock()
+	r.persistRuntimeState(0)
 
 	res := CondenseResult{
 		Condensed:      true,
@@ -357,9 +377,98 @@ func findSafeCondenseSplit(messages []chatMessage, keepTail int) int {
 	return -1
 }
 
+func (r *Runner) condenserMode() string {
+	if r == nil || r.engine == nil {
+		return "auto"
+	}
+	v, err := r.engine.GetProjectSetting("condenser_mode")
+	if err != nil {
+		return "auto"
+	}
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "deterministic":
+		return "deterministic"
+	case "llm":
+		return "llm"
+	default:
+		return "auto"
+	}
+}
+
+func isToolHeavySpan(span []chatMessage) bool {
+	if len(span) == 0 {
+		return false
+	}
+	toolEvents := 0
+	for _, m := range span {
+		if m.Role == "tool" || (m.Role == "assistant" && len(m.ToolCalls) > 0 && strings.TrimSpace(m.Content) == "") {
+			toolEvents++
+		}
+	}
+	return toolEvents*2 >= len(span)
+}
+
+func compactCheckpointTailToolBlobs(history []chatMessage) []chatMessage {
+	if len(history) <= 4 {
+		return history
+	}
+	out := make([]chatMessage, len(history))
+	copy(out, history)
+	// Keep messages[0..1] (system head + episodic summary) and the newest 2 messages untouched;
+	// compress older raw tool payloads > 2KB so condensation checkpoints stay lean.
+	cutoff := len(out) - 2
+	for i := 2; i < cutoff; i++ {
+		if out[i].Role == "tool" && len(out[i].Content) > 2048 {
+			head := clipTextRunes(out[i].Content, 420)
+			out[i].Content = fmt.Sprintf("%s\n... [checkpoint compacted %d tool bytes; original kept in conversation_events]", head, len(out[i].Content))
+		}
+	}
+	return out
+}
+
+func (r *Runner) buildDBEnrichedCondenseSummary(oldSpan []chatMessage) string {
+	base := buildDeterministicCondenseSummary(oldSpan)
+	if r == nil || r.engine == nil {
+		return base
+	}
+	r.mu.RLock()
+	threadID := r.effectiveThreadIDLocked()
+	r.mu.RUnlock()
+
+	var extras []string
+	if snaps, err := r.engine.ListTurnSnapshots(threadID, 12); err == nil && len(snaps) > 0 {
+		seen := make(map[string]bool)
+		var paths []string
+		for _, sn := range snaps {
+			if !seen[sn.RelPath] {
+				seen[sn.RelPath] = true
+				paths = append(paths, fmt.Sprintf("%s (%s +%d/-%d)", sn.RelPath, sn.State, sn.LinesAdded, sn.LinesRemoved))
+			}
+		}
+		if len(paths) > 0 {
+			extras = append(extras, "Tracked Snapshots: "+strings.Join(paths, ", "))
+		}
+	}
+	if todos, err := r.engine.ListTodos(false); err == nil && len(todos) > 0 {
+		var open []string
+		for _, td := range todos {
+			open = append(open, fmt.Sprintf("#%d %s", td.ID, clipTextRunes(td.Description, 80)))
+			if len(open) >= 5 {
+				break
+			}
+		}
+		extras = append(extras, "Open Todos: "+strings.Join(open, "; "))
+	}
+	if len(extras) == 0 {
+		return base
+	}
+	return base + "\n" + strings.Join(extras, "\n")
+}
+
 func (r *Runner) summarizeSpanWithCondenser(ctx context.Context, oldSpan []chatMessage) string {
-	detSummary := buildDeterministicCondenseSummary(oldSpan)
-	if !r.hasConfiguredProvider() {
+	detSummary := r.buildDBEnrichedCondenseSummary(oldSpan)
+	mode := r.condenserMode()
+	if mode == "deterministic" || (mode == "auto" && isToolHeavySpan(oldSpan)) || !r.hasConfiguredProvider() {
 		return detSummary
 	}
 
@@ -391,7 +500,7 @@ func (r *Runner) summarizeSpanWithCondenser(ctx context.Context, oldSpan []chatM
 			Role: "system",
 			Content: "Summarize the conversation span into EXACTLY these 5 numbered markdown sections:\n" +
 				"1. Goal:\n2. Modified Files & Line State:\n3. Active Errors:\n4. Rejected/Undone Changes:\n5. Next Step:\n" +
-				"Be factual and concise. Omit filler.",
+				"Be factual and concise. Preserve discovered file paths, symbol names, and key audit findings so inspected files do not need to be re-read. Omit filler.",
 		},
 		{
 			Role:    "user",
@@ -438,7 +547,12 @@ func buildDeterministicCondenseSummary(span []chatMessage) string {
 
 	for _, m := range span {
 		trimmed := strings.TrimSpace(m.Content)
-		if m.Role == "user" && goal == "(none recorded)" && trimmed != "" && !strings.HasPrefix(trimmed, "[Episodic Condensation Summary]") {
+		if isEpisodicSummaryMsg(m) {
+			// Carry forward inspected/modified context without letting prior
+			// section headers ("4. Rejected/Undone Changes:") self-match.
+			continue
+		}
+		if m.Role == "user" && goal == "(none recorded)" && trimmed != "" {
 			firstLine := strings.Split(trimmed, "\n")[0]
 			goal = clipTextRunes(firstLine, 180)
 		}
@@ -453,11 +567,16 @@ func buildDeterministicCondenseSummary(span []chatMessage) string {
 				}
 			}
 		}
-		low := strings.ToLower(trimmed)
-		if m.Role == "tool" && (strings.Contains(low, "error") || strings.Contains(low, "failed") || strings.Contains(low, "denied by tether guard")) {
-			activeErrors = append(activeErrors, clipTextRunes(strings.Split(trimmed, "\n")[0], 140))
+		if m.Role == "tool" {
+			if errLine := extractToolErrorSummaryLine(trimmed); errLine != "" {
+				activeErrors = append(activeErrors, clipTextRunes(errLine, 140))
+			}
 		}
-		if strings.Contains(low, "rejected by the user") || strings.Contains(low, "undo") || strings.Contains(low, "reverted") {
+		low := strings.ToLower(trimmed)
+		if strings.Contains(low, "rejected by the user") ||
+			strings.Contains(low, "reverted changes") ||
+			strings.Contains(low, "rolled back") ||
+			(m.Role == "user" && (strings.Contains(low, "/undo") || strings.Contains(low, "undo"))) {
 			rejectedOrUndone = append(rejectedOrUndone, clipTextRunes(strings.Split(trimmed, "\n")[0], 140))
 		}
 		if m.Role == "assistant" && trimmed != "" {
@@ -491,6 +610,39 @@ func buildDeterministicCondenseSummary(span []chatMessage) string {
 	)
 }
 
+func extractToolErrorSummaryLine(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	lines := strings.Split(raw, "\n")
+	for i, line := range lines {
+		if i >= 24 {
+			break
+		}
+		s := strings.TrimSpace(line)
+		if s == "" {
+			continue
+		}
+		low := strings.ToLower(s)
+		switch {
+		case strings.HasPrefix(low, "exit error:"),
+			strings.HasPrefix(low, "denied by tether guard:"),
+			strings.HasPrefix(low, "error executing tool"),
+			strings.HasPrefix(low, "error:"),
+			strings.HasPrefix(low, "fatal:"),
+			strings.HasPrefix(low, "panic:"),
+			strings.HasPrefix(low, "fail\t"),
+			strings.HasPrefix(low, "fail "),
+			strings.Contains(low, "syntaxerror:"),
+			strings.Contains(low, "typeerror:"),
+			strings.Contains(low, "referenceerror:"),
+			strings.Contains(low, ": error ts"):
+			return s
+		}
+	}
+	return ""
+}
+
 func (r *Runner) invalidateCondensedFileHashesLocked(remaining []chatMessage) {
 	if len(r.activeFileHashes) == 0 {
 		return
@@ -519,4 +671,56 @@ func (r *Runner) hasConfiguredProvider() bool {
 		return url != "" && !strings.HasPrefix(url, "http://localhost:11434")
 	}
 	return strings.TrimSpace(key) != "" && strings.TrimSpace(url) != ""
+}
+
+const inspectedFilesPrefix = "Already Inspected Files (verified — do NOT re-read unless modified): "
+
+func collectInspectedFiles(span []chatMessage) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+
+	for _, m := range span {
+		if isEpisodicSummaryMsg(m) {
+			if _, rest, ok := strings.Cut(m.Content, inspectedFilesPrefix); ok {
+				firstLine := strings.Split(rest, "\n")[0]
+				for _, item := range strings.Split(firstLine, ",") {
+					add(item)
+				}
+			}
+		}
+		for _, tc := range m.ToolCalls {
+			switch tc.Function.Name {
+			case "read_file", "grep":
+				var p struct {
+					Path string `json:"path"`
+				}
+				if json.Unmarshal([]byte(tc.Function.Arguments), &p) == nil {
+					add(p.Path)
+				}
+			default:
+				if strings.HasPrefix(tc.Function.Name, "mcp_") {
+					var p struct {
+						RelativePath string `json:"relative_path"`
+						Path         string `json:"path"`
+					}
+					if json.Unmarshal([]byte(tc.Function.Arguments), &p) == nil {
+						add(p.RelativePath)
+						add(p.Path)
+					}
+				}
+			}
+		}
+	}
+	if len(out) > 40 {
+		out = out[len(out)-40:]
+	}
+	return out
 }

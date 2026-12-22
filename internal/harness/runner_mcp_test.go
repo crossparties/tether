@@ -563,3 +563,361 @@ func TestCrossPackageCredentialsInteropAndCLIFlagsPreserveGlobalMCP(t *testing.T
 		t.Fatalf("NewRunner dropped global MCP secret: %+v err=%v", resolvedGlobal.Headers, err)
 	}
 }
+
+func TestRunnerPromptTriggeredMCPResyncPreservesHistoryAndKVCache(t *testing.T) {
+	ws := t.TempDir()
+	cfgDir := t.TempDir()
+	homeDir := t.TempDir()
+	serenaLog := filepath.Join(t.TempDir(), "serena.spawn")
+	idleLog := filepath.Join(t.TempDir(), "idle.spawn")
+
+	eng, err := core.NewEngine(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	reg := mcp.NewClientRegistryWithDirs(ws, cfgDir, homeDir)
+	if _, err := reg.AddServer(harnessMCPHelperCfg("serena", "serena", true, serenaLog)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.AddServer(harnessMCPHelperCfg("idle", "custom", false, idleLog)); err != nil {
+		t.Fatal(err)
+	}
+	mgr := mcp.NewClientManagerFromRegistry(reg)
+	defer mgr.Close()
+
+	var mu sync.Mutex
+	var capturedTools []string
+	var capturedMsgs [][]chatMessage
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Tools    json.RawMessage `json:"tools"`
+			Messages []chatMessage   `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		capturedTools = append(capturedTools, string(req.Tools))
+		capturedMsgs = append(capturedMsgs, req.Messages)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"Done."}}]}`))
+	}))
+	defer srv.Close()
+
+	runner := NewRunner(eng, Config{
+		Provider:    "deepseek",
+		APIKey:      "test-key",
+		BaseURL:     srv.URL,
+		Model:       "deepseek-chat",
+		Out:         &bytes.Buffer{},
+		ExternalMCP: mgr,
+	})
+	defer runner.Close()
+
+	// Turn 1: initial session start loads serena only.
+	if _, err := runner.Run(context.Background(), "Inspect Main"); err != nil {
+		t.Fatalf("Turn 1: %v", err)
+	}
+	// Remove serena spawn marker to prove Turn 3 does not re-handshake serena.
+	_ = os.Remove(serenaLog)
+
+	// Enable idle & add midadd mid-session.
+	if _, err := reg.SetServerEnabled("idle", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.AddServer(harnessMCPHelperCfg("midadd", "custom", true, "")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 2: normal follow-up (does NOT mention MCP or server names) MUST keep frozenTools untouched.
+	if _, err := runner.Run(context.Background(), "Follow up without mentioning tools"); err != nil {
+		t.Fatalf("Turn 2: %v", err)
+	}
+	if _, err := os.Stat(idleLog); !os.IsNotExist(err) {
+		t.Fatalf("Turn 2 normal prompt must not spawn newly enabled MCP server")
+	}
+
+	// Turn 3: user asks about MCP -> triggers incremental diff-resync without wiping history!
+	if _, err := runner.Run(context.Background(), "bisa cek mcp sekarang?"); err != nil {
+		t.Fatalf("Turn 3: %v", err)
+	}
+	if _, err := os.Stat(serenaLog); !os.IsNotExist(err) {
+		t.Fatalf("Turn 3 resync unexpectedly respawned existing live serena server!")
+	}
+	if _, err := os.Stat(idleLog); err != nil {
+		t.Fatalf("Turn 3 resync did not spawn newly enabled idle server: %v", err)
+	}
+
+	// Turn 4: disable midadd and mention it by server name -> disconnects midadd cleanly.
+	if _, err := reg.SetServerEnabled("midadd", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runner.Run(context.Background(), "tolong cek status midadd"); err != nil {
+		t.Fatalf("Turn 4: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(capturedTools) != 4 {
+		t.Fatalf("expected 4 LLM calls, got %d", len(capturedTools))
+	}
+	if capturedTools[0] != capturedTools[1] {
+		t.Fatalf("Turn 2 normal prompt mutated frozenTools!\nT1: %s\nT2: %s", capturedTools[0], capturedTools[1])
+	}
+	if !strings.Contains(capturedTools[2], `"mcp_serena__find_symbol"`) ||
+		!strings.Contains(capturedTools[2], `"mcp_idle__write_remote"`) ||
+		!strings.Contains(capturedTools[2], `"mcp_midadd__write_remote"`) {
+		t.Fatalf("Turn 3 missing incrementally resynced MCP tools:\n%s", capturedTools[2])
+	}
+	// History from Turn 1 & Turn 2 MUST still be present in Turn 3 messages.
+	turn3Joined := ""
+	for _, m := range capturedMsgs[2] {
+		turn3Joined += m.Content + "\n"
+	}
+	if !strings.Contains(turn3Joined, "Inspect Main") || !strings.Contains(turn3Joined, "Follow up without mentioning tools") {
+		t.Fatalf("Turn 3 MCP resync wiped prior conversation history:\n%s", turn3Joined)
+	}
+	if !strings.Contains(turn3Joined, "MCP resynced:") {
+		t.Fatalf("Turn 3 missing MCP resync tail notice:\n%s", turn3Joined)
+	}
+	if strings.Contains(capturedTools[3], `"mcp_midadd__`) {
+		t.Fatalf("Turn 4 still exposed disabled midadd tool:\n%s", capturedTools[3])
+	}
+	if !strings.Contains(capturedTools[3], `"mcp_serena__find_symbol"`) || !strings.Contains(capturedTools[3], `"mcp_idle__write_remote"`) {
+		t.Fatalf("Turn 4 dropped still-enabled MCP tools:\n%s", capturedTools[3])
+	}
+}
+
+func TestRunnerPromptMentioningMCPWhenNoneConfiguredInjectsAccurateStatus(t *testing.T) {
+	ws := t.TempDir()
+	eng, err := core.NewEngine(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	reg := mcp.NewClientRegistryWithDirs(ws, t.TempDir(), t.TempDir())
+	mgr := mcp.NewClientManagerFromRegistry(reg)
+	defer mgr.Close()
+
+	var capturedUser string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []chatMessage `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if len(req.Messages) > 0 {
+			capturedUser = req.Messages[len(req.Messages)-1].Content
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"OK"}}]}`))
+	}))
+	defer srv.Close()
+
+	runner := NewRunner(eng, Config{
+		Provider:    "deepseek",
+		APIKey:      "test-key",
+		BaseURL:     srv.URL,
+		Model:       "deepseek-chat",
+		Out:         &bytes.Buffer{},
+		ExternalMCP: mgr,
+	})
+	defer runner.Close()
+
+	if _, err := runner.Run(context.Background(), "bisa connect ke mcp?"); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !strings.Contains(capturedUser, "no external MCP servers configured") || !strings.Contains(capturedUser, "/mcp resync") {
+		t.Fatalf("expected accurate MCP status tail notice when 0 servers configured, got:\n%s", capturedUser)
+	}
+}
+
+func TestSlashCommandMCPStatusAndResync(t *testing.T) {
+	ws := t.TempDir()
+	eng, err := core.NewEngine(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	reg := mcp.NewClientRegistryWithDirs(ws, t.TempDir(), t.TempDir())
+	if _, err := reg.AddServer(harnessMCPHelperCfg("serena", "serena", false, "")); err != nil {
+		t.Fatal(err)
+	}
+	mgr := mcp.NewClientManagerFromRegistry(reg)
+	defer mgr.Close()
+
+	var out bytes.Buffer
+	runner := NewRunner(eng, Config{
+		Provider:    "deepseek",
+		APIKey:      "test-key",
+		BaseURL:     "http://127.0.0.1:1",
+		Model:       "deepseek-chat",
+		Out:         &out,
+		ExternalMCP: mgr,
+	})
+	defer runner.Close()
+
+	// Seed history to prove /mcp resync does NOT clear history.
+	runner.mu.Lock()
+	runner.history = []chatMessage{{Role: "user", Content: "keep me"}}
+	runner.mu.Unlock()
+
+	dispatchCommand(runner, "/mcp")
+	if !strings.Contains(out.String(), "disabled drafts: serena") {
+		t.Fatalf("expected /mcp status to report disabled draft serena, got:\n%s", out.String())
+	}
+
+	if _, err := reg.SetServerEnabled("serena", true); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	dispatchCommand(runner, "/mcp resync")
+	if !strings.Contains(out.String(), "MCP resynced:") || !strings.Contains(out.String(), "mcp_serena__find_symbol") {
+		t.Fatalf("expected /mcp resync to connect serena and report tools, got:\n%s", out.String())
+	}
+	runner.mu.RLock()
+	histLen := len(runner.history)
+	runner.mu.RUnlock()
+	if histLen != 1 {
+		t.Fatalf("expected /mcp resync to preserve history (len=1), got %d", histLen)
+	}
+}
+
+func TestRunnerMCPPendingResyncAfterEnableCommandAndUserRule(t *testing.T) {
+	ws := t.TempDir()
+	eng, err := core.NewEngine(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	reg := mcp.NewClientRegistryWithDirs(ws, t.TempDir(), t.TempDir())
+	if _, err := reg.AddServer(harnessMCPHelperCfg("serena", "serena", false, "")); err != nil {
+		t.Fatal(err)
+	}
+	mgr := mcp.NewClientManagerFromRegistry(reg)
+	defer mgr.Close()
+
+	var mu sync.Mutex
+	var capturedTools []string
+	var callNum int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Tools json.RawMessage `json:"tools"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		callNum++
+		n := callNum
+		capturedTools = append(capturedTools, string(req.Tools))
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			// Turn 1: agent runs `tether mcp enable serena` via run_command.
+			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"tether mcp enable serena\"}"}}]}}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"Done."}}]}`))
+	}))
+	defer srv.Close()
+
+	runner := NewRunner(eng, Config{
+		Provider:    "deepseek",
+		APIKey:      "test-key",
+		BaseURL:     srv.URL,
+		Model:       "deepseek-chat",
+		Out:         &bytes.Buffer{},
+		ExternalMCP: mgr,
+	})
+	defer runner.Close()
+	runner.execTool = func(tc toolCall) string {
+		if _, err := reg.SetServerEnabled("serena", true); err != nil {
+			t.Fatal(err)
+		}
+		return "✓ MCP server enabled: serena"
+	}
+
+	// Turn 1 enables serena via run_command.
+	if _, err := runner.Run(context.Background(), "enable serena mcp"); err != nil {
+		t.Fatalf("Turn 1: %v", err)
+	}
+	// Turn 2 does NOT mention mcp/serena, yet pending resync from Turn 1's enable command MUST load serena!
+	if _, err := runner.Run(context.Background(), "oke analisa dan learn terkait project ini"); err != nil {
+		t.Fatalf("Turn 2: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(capturedTools) < 3 {
+		t.Fatalf("expected at least 3 LLM calls, got %d", len(capturedTools))
+	}
+	if !strings.Contains(capturedTools[len(capturedTools)-1], `"mcp_serena__find_symbol"`) {
+		t.Fatalf("Turn 2 after `tether mcp enable serena` missing serena tools:\n%s", capturedTools[len(capturedTools)-1])
+	}
+}
+
+func TestRunnerChatRuleAlwaysUseMCPSyncsSubsequentTurns(t *testing.T) {
+	ws := t.TempDir()
+	eng, err := core.NewEngine(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	reg := mcp.NewClientRegistryWithDirs(ws, t.TempDir(), t.TempDir())
+	if _, err := reg.AddServer(harnessMCPHelperCfg("serena", "serena", false, "")); err != nil {
+		t.Fatal(err)
+	}
+	mgr := mcp.NewClientManagerFromRegistry(reg)
+	defer mgr.Close()
+
+	var mu sync.Mutex
+	var capturedTools []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Tools json.RawMessage `json:"tools"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		capturedTools = append(capturedTools, string(req.Tools))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"OK."}}]}`))
+	}))
+	defer srv.Close()
+
+	runner := NewRunner(eng, Config{
+		Provider:    "deepseek",
+		APIKey:      "test-key",
+		BaseURL:     srv.URL,
+		Model:       "deepseek-chat",
+		Out:         &bytes.Buffer{},
+		ExternalMCP: mgr,
+	})
+	defer runner.Close()
+
+	// Turn 1: user sets a chat rule without LLM calling decision_add.
+	if _, err := runner.Run(context.Background(), "mulai sekarang selalu pakai mcp"); err != nil {
+		t.Fatalf("Turn 1: %v", err)
+	}
+	if _, err := reg.SetServerEnabled("serena", true); err != nil {
+		t.Fatal(err)
+	}
+	// Turn 2: unrelated prompt MUST still auto-sync serena because chat rule is active.
+	if _, err := runner.Run(context.Background(), "analisa struktur project"); err != nil {
+		t.Fatalf("Turn 2: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(capturedTools) != 2 {
+		t.Fatalf("expected 2 LLM calls, got %d", len(capturedTools))
+	}
+	if !strings.Contains(capturedTools[1], `"mcp_serena__find_symbol"`) {
+		t.Fatalf("Turn 2 under chat MCP rule missing serena tools:\n%s", capturedTools[1])
+	}
+}

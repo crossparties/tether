@@ -636,6 +636,14 @@ func TestEndToEndMockAIWebFlowApprovalUndoCrewTokensAndMCP(t *testing.T) {
 		t.Fatalf("POST /api/v1/mcp/serena/toggle failed: %d", mcpToggle.StatusCode)
 	}
 
+	// POST /api/v1/mcp/resync incrementally connects newly enabled serena into the active session.
+	mcpResync := wc.do(http.MethodPost, "/api/v1/mcp/resync", map[string]any{}, nil)
+	resyncRaw, _ := io.ReadAll(mcpResync.Body)
+	mcpResync.Body.Close()
+	if mcpResync.StatusCode != http.StatusOK || !strings.Contains(string(resyncRaw), "mcp_serena__find_symbol") {
+		t.Fatalf("POST /api/v1/mcp/resync unexpected (%d): %s", mcpResync.StatusCode, string(resyncRaw))
+	}
+
 	// Modifying env on an already-enabled server without setting enabled=false requires testing modified config first.
 	mcpPatchEnabled := wc.do(http.MethodPatch, "/api/v1/mcp/serena", map[string]any{
 		"env": map[string]string{

@@ -16,12 +16,15 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/crossparties/tether/internal/core"
 )
 
 const (
@@ -296,30 +299,108 @@ func (m *ClientManager) dialAndHandshake(ctx context.Context, cfg ExternalMCPCon
 	return client, warnings, nil
 }
 
+// SyncResult summarizes an incremental diff-sync between mcp.json and live MCP connections.
+type SyncResult struct {
+	Tools           []ExternalTool    `json:"tools"`
+	ConfiguredCount int               `json:"configured_count"`
+	EnabledServers  []string          `json:"enabled_servers"`
+	DisabledServers []string          `json:"disabled_servers,omitempty"`
+	ConnectedNew    []string          `json:"connected_new,omitempty"`
+	Disconnected    []string          `json:"disconnected,omitempty"`
+	LoadErrors      map[string]string `json:"load_errors,omitempty"`
+}
+
 // ListEnabledTools lazily connects ONLY to servers with Enabled == true, discovers
 // their tools, applies preset/allow/deny filters, namespaces names cleanly, and
 // returns deterministic sorted tool descriptors.
 func (m *ClientManager) ListEnabledTools(ctx context.Context) ([]ExternalTool, error) {
-	if m == nil || m.registry == nil {
-		return nil, nil
-	}
-	servers, err := m.registry.ListServers()
+	res, err := m.SyncEnabledTools(ctx)
 	if err != nil {
 		return nil, err
 	}
+	return res.Tools, nil
+}
+
+// SyncEnabledTools reconciles live external MCP connections against the current
+// global + project mcp.json registries:
+//   - Existing live connections whose config is unchanged are reused without re-handshaking.
+//   - Newly enabled servers (or ones whose transport config changed) are spawned and handshaked.
+//   - Removed or disabled servers have their stale connections closed cleanly.
+func (m *ClientManager) SyncEnabledTools(ctx context.Context) (SyncResult, error) {
+	var res SyncResult
+	if m == nil || m.registry == nil {
+		return res, nil
+	}
+	servers, err := m.registry.ListServers()
+	if err != nil {
+		return res, err
+	}
+	res.ConfiguredCount = len(servers)
 
 	var enabled []ExternalMCPConfig
+	enabledByKey := make(map[string]ExternalMCPConfig)
 	for _, s := range servers {
 		if s.Enabled {
 			enabled = append(enabled, s)
+			enabledByKey[strings.ToLower(strings.TrimSpace(s.Name))] = s
+			res.EnabledServers = append(res.EnabledServers, s.Name)
+		} else {
+			res.DisabledServers = append(res.DisabledServers, s.Name)
 		}
 	}
+	sort.Strings(res.EnabledServers)
+	sort.Strings(res.DisabledServers)
+
+	// Disconnect stale connections (removed, disabled, or transport-reconfigured).
+	type connSnapshot struct {
+		key  string
+		name string
+		cfg  ExternalMCPConfig
+		dead bool
+	}
+	m.mu.Lock()
+	existing := make([]connSnapshot, 0, len(m.conns))
+	for k, c := range m.conns {
+		existing = append(existing, connSnapshot{
+			key:  k,
+			name: c.cfg.Name,
+			cfg:  c.cfg,
+			dead: c.isClosed(),
+		})
+	}
+	m.mu.Unlock()
+
+	liveKeys := make(map[string]bool, len(existing))
+	for _, snap := range existing {
+		srv, stillEnabled := enabledByKey[snap.key]
+		if !stillEnabled {
+			_ = m.Disconnect(snap.key)
+			label := snap.name
+			if label == "" {
+				label = snap.key
+			}
+			res.Disconnected = append(res.Disconnected, label)
+			continue
+		}
+		if snap.dead {
+			_ = m.Disconnect(snap.key)
+			continue
+		}
+		resolved, rerr := m.registry.ResolveRuntimeSecrets(srv)
+		if rerr == nil && !sameExternalTransportConfig(snap.cfg, resolved) {
+			_ = m.Disconnect(snap.key)
+			continue
+		}
+		liveKeys[snap.key] = true
+	}
+	sort.Strings(res.Disconnected)
+
 	if len(enabled) == 0 {
 		m.mu.Lock()
 		m.tools = make(map[string]ExternalTool)
 		m.loadErrors = make(map[string]string)
 		m.mu.Unlock()
-		return nil, nil
+		return res, nil
 	}
 
 	var all []ExternalTool
@@ -327,10 +408,15 @@ func (m *ClientManager) ListEnabledTools(ctx context.Context) ([]ExternalTool, e
 	nextErrs := make(map[string]string)
 
 	for _, srv := range enabled {
+		key := strings.ToLower(strings.TrimSpace(srv.Name))
+		wasConnected := liveKeys[key]
 		conn, cerr := m.EnsureConnected(ctx, srv.Name)
 		if cerr != nil {
 			nextErrs[srv.Name] = cerr.Error()
 			continue
+		}
+		if !wasConnected {
+			res.ConnectedNew = append(res.ConnectedNew, srv.Name)
 		}
 		rawTools, lerr := conn.listTools(ctx)
 		if lerr != nil {
@@ -347,6 +433,7 @@ func (m *ClientManager) ListEnabledTools(ctx context.Context) ([]ExternalTool, e
 		}
 	}
 
+	sort.Strings(res.ConnectedNew)
 	sort.Slice(all, func(i, j int) bool {
 		return all[i].Name < all[j].Name
 	})
@@ -356,7 +443,20 @@ func (m *ClientManager) ListEnabledTools(ctx context.Context) ([]ExternalTool, e
 	m.loadErrors = nextErrs
 	m.mu.Unlock()
 
-	return all, nil
+	res.Tools = all
+	if len(nextErrs) > 0 {
+		res.LoadErrors = maps.Clone(nextErrs)
+	}
+	return res, nil
+}
+
+func sameExternalTransportConfig(a, b ExternalMCPConfig) bool {
+	return strings.EqualFold(strings.TrimSpace(a.Transport), strings.TrimSpace(b.Transport)) &&
+		strings.TrimSpace(a.Command) == strings.TrimSpace(b.Command) &&
+		slices.Equal(a.Args, b.Args) &&
+		strings.TrimSpace(a.URL) == strings.TrimSpace(b.URL) &&
+		maps.Equal(a.Env, b.Env) &&
+		maps.Equal(a.Headers, b.Headers)
 }
 
 func uniqueNamespacedName(used map[string]ExternalTool, serverName, rawToolName string) string {
@@ -620,7 +720,7 @@ func (c *externalClient) initialize(ctx context.Context) error {
 		"capabilities":    map[string]any{},
 		"clientInfo": map[string]any{
 			"name":    "tether",
-			"version": "0.3.0",
+			"version": core.AppVersion,
 		},
 	}
 	if _, err := c.transport.call(ctx, "initialize", params); err != nil {

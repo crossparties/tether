@@ -125,21 +125,36 @@ func SanitizeMessages(messages []chatMessage, opts SanitizeOptions) []chatMessag
 		}
 	}
 
-	// Pass 4: Orphaned tool-call repair (ensure every assistant tool_call has a matching tool message).
+	// Pass 4: Orphaned tool-call & orphaned tool-message repair:
+	//  - Drop any role="tool" message that does not immediately follow an assistant message
+	//    with matching tool_calls (or is unmatched / duplicate for that assistant's tool_calls).
+	//  - Insert synthetic tool responses for any assistant tool_call missing a tool reply.
 	repaired := make([]chatMessage, 0, len(cleaned))
 	for i := 0; i < len(cleaned); i++ {
 		m := cleaned[i]
+		if m.Role == "tool" {
+			// Orphaned tool message with no preceding assistant(tool_calls) — drop it so
+			// OpenAI/DeepSeek APIs never reject the transcript with HTTP 400.
+			continue
+		}
 		repaired = append(repaired, m)
 		if m.Role != "assistant" || len(m.ToolCalls) == 0 {
 			continue
 		}
 
+		expected := make(map[string]bool, len(m.ToolCalls))
+		for _, tc := range m.ToolCalls {
+			if tc.ID != "" {
+				expected[tc.ID] = true
+			}
+		}
 		answered := make(map[string]bool, len(m.ToolCalls))
 		j := i + 1
 		for j < len(cleaned) && cleaned[j].Role == "tool" {
-			repaired = append(repaired, cleaned[j])
-			if cleaned[j].ToolCallID != "" {
-				answered[cleaned[j].ToolCallID] = true
+			id := cleaned[j].ToolCallID
+			if id != "" && expected[id] && !answered[id] {
+				repaired = append(repaired, cleaned[j])
+				answered[id] = true
 			}
 			j++
 		}

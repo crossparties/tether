@@ -20,7 +20,7 @@ const (
 	CommandSuccess = "#A6E3A1" // /command palette & successful state (Green)
 	DangerAlert    = "#F38BA8" // High-risk approval modal & errors (Red/Maroon)
 	SideChatAccent = "#FAB387" // /btw ephemeral side-channel accent (Peach)
-	MutedMeta      = "#6C7086" // Line numbers, timestamps, shortcuts (Overlay0)
+	MutedMeta      = "#9CA3BD" // Line numbers, timestamps, shortcuts (WCAG AA calibrated slate)
 	TextPrimary    = "#CDD6F4" // Primary readable text (Text)
 )
 

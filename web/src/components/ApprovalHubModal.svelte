@@ -1,5 +1,12 @@
 <script lang="ts">
   import { apiFetch } from '../lib/api';
+  import {
+    buildOffsetQuery,
+    emptyOffsetMeta,
+    mergeUniqueByKey,
+    refreshWindowLimit,
+    type OffsetPageMeta,
+  } from '../lib/pagination';
   import { isDestructiveCommandText } from '../lib/safety';
   import { app } from '../lib/store.svelte';
   import type { ApprovalGrant, CrewSession, PendingApproval } from '../lib/types';
@@ -9,11 +16,14 @@
   import DiffCodeBlock from './ui/DiffCodeBlock.svelte';
   import EmptyState from './ui/EmptyState.svelte';
   import ModalDialog from './ui/ModalDialog.svelte';
+  import PaginationBar from './ui/PaginationBar.svelte';
 
   let expandedIds = $state<Record<string, boolean>>({});
   let batchReason = $state('');
   let busy = $state(false);
   let grants = $state<ApprovalGrant[]>([]);
+  let grantsPage = $state<OffsetPageMeta>(emptyOffsetMeta(30));
+  let grantsLoadingMore = $state(false);
   let showGrants = $state(false);
 
   const activeCrews = $derived(app.crews.filter((c) => c.status === 'active'));
@@ -44,9 +54,16 @@
     return app.pendingApprovals.filter((p) => (p.actor_id || 'main') === f);
   });
 
-  const anyNonDestructive = $derived(
-    filteredApprovals.some((item) => !(item.tool === 'run_command' && isDestructiveCommandText(item.command)))
+  function isDestructiveItem(item: PendingApproval): boolean {
+    return item.tool === 'run_command' && isDestructiveCommandText(item.command);
+  }
+
+  const safeFilteredApprovals = $derived(
+    filteredApprovals.filter((item) => !isDestructiveItem(item))
   );
+
+  const anyNonDestructive = $derived(safeFilteredApprovals.length > 0);
+  const destructiveFilteredCount = $derived(filteredApprovals.length - safeFilteredApprovals.length);
 
   function close() {
     app.approvalHubOpen = false;
@@ -71,14 +88,15 @@
 
   async function decideFiltered(verdict: 'once' | 'folder' | 'session' | 'reject') {
     if (busy || filteredApprovals.length === 0) return;
+    // BUG-6: Never auto-approve destructive shell commands in a batch action; require individual review.
+    const targets = verdict === 'reject' ? filteredApprovals : safeFilteredApprovals;
+    if (targets.length === 0) return;
     busy = true;
     try {
-      const f = app.approvalHubFilter;
-      if (!f || f === 'all') {
-        await app.submitBatchApprovals(verdict, { all: true, reason: verdict === 'reject' ? batchReason : '' });
-      } else {
-        await app.submitBatchApprovals(verdict, { actorId: f, reason: verdict === 'reject' ? batchReason : '' });
-      }
+      await app.submitBatchApprovals(verdict, {
+        ids: targets.map((t) => t.id),
+        reason: verdict === 'reject' ? batchReason : '',
+      });
       batchReason = '';
     } catch (ex) {
       app.notify(ex instanceof Error ? ex.message : 'Batch approval failed', 'error');
@@ -88,8 +106,31 @@
   }
 
   async function loadGrants() {
-    const res = await apiFetch<{ grants: ApprovalGrant[] }>('/api/v1/grants').catch(() => null);
-    if (res) grants = res.grants ?? [];
+    const limit = refreshWindowLimit(grants.length, 30, 200);
+    const res = await apiFetch<{ grants: ApprovalGrant[]; page?: OffsetPageMeta }>(
+      `/api/v1/grants${buildOffsetQuery({ limit, offset: 0 })}`
+    ).catch(() => null);
+    if (res) {
+      grants = res.grants ?? [];
+      grantsPage = res.page ?? { total: grants.length, limit, offset: 0, has_more: false };
+    }
+  }
+
+  async function loadMoreGrants() {
+    if (grantsLoadingMore || !grantsPage.has_more) return;
+    grantsLoadingMore = true;
+    try {
+      const offset = grants.length;
+      const res = await apiFetch<{ grants: ApprovalGrant[]; page?: OffsetPageMeta }>(
+        `/api/v1/grants${buildOffsetQuery({ limit: 30, offset })}`
+      ).catch(() => null);
+      if (res) {
+        grants = mergeUniqueByKey(grants, res.grants ?? [], (g) => g.id);
+        grantsPage = res.page ?? { total: grants.length, limit: 30, offset, has_more: false };
+      }
+    } finally {
+      grantsLoadingMore = false;
+    }
   }
 
   async function revokeAllGrants() {
@@ -181,14 +222,19 @@
 
     {#if filteredApprovals.length > 0}
       <div class="batch-bar">
-        <button type="button" class="btn btn-sm btn-success" disabled={busy} onclick={() => decideFiltered('once')}>
-          <Icon name="check" size={14} />
-          <span>Approve All Once ({filteredApprovals.length})</span>
-        </button>
+        {#if safeFilteredApprovals.length > 0}
+          <button type="button" class="btn btn-sm btn-success" disabled={busy} onclick={() => decideFiltered('once')}>
+            <Icon name="check" size={14} />
+            <span>Approve Safe Once ({safeFilteredApprovals.length})</span>
+          </button>
+        {/if}
         {#if anyNonDestructive}
           <button type="button" class="btn btn-sm btn-crew" disabled={busy} onclick={() => decideFiltered('folder')}>
-            Allow All Folders / Prefixes
+            Allow Safe Folders / Prefixes
           </button>
+        {/if}
+        {#if destructiveFilteredCount > 0}
+          <span class="pill pill-danger">{destructiveFilteredCount} destructive require individual review</span>
         {/if}
         <input
           class="input batch-reason"
@@ -249,7 +295,7 @@
 
     <div class="section-block">
       <div class="sec-head">
-        <strong>Crew Workers &amp; File Leases ({app.crews.length})</strong>
+        <strong>Crew Workers &amp; File Leases ({app.crewsPage.total || app.crews.length})</strong>
         <span class="muted">Inspect a Crew transcript, release file locks, or abort a worker.</span>
       </div>
 
@@ -258,7 +304,9 @@
       {:else}
         <div class="crew-grid">
           {#each app.crews as c (c.id)}
-            {@const waitingCount = app.pendingApprovals.filter((p) => p.actor_id === c.id).length}
+            {@const crewPending = app.pendingApprovals.filter((p) => p.actor_id === c.id)}
+            {@const waitingCount = crewPending.length}
+            {@const safeCrewIds = crewPending.filter((p) => !isDestructiveItem(p)).map((p) => p.id)}
             <div class="crew-card card">
               <div class="crew-card-head">
                 <span class="pill pill-crew">Crew [{c.name}]</span>
@@ -282,14 +330,14 @@
                 <button type="button" class="btn btn-sm btn-primary" onclick={() => inspectCrew(c)}>
                   Open Transcript
                 </button>
-                {#if waitingCount > 0}
+                {#if safeCrewIds.length > 0}
                   <button
                     type="button"
                     class="btn btn-sm btn-success"
                     disabled={busy}
-                    onclick={() => app.submitBatchApprovals('once', { actorId: c.id })}
+                    onclick={() => app.submitBatchApprovals('once', { ids: safeCrewIds })}
                   >
-                    Approve Crew ({waitingCount})
+                    Approve Crew Safe ({safeCrewIds.length})
                   </button>
                 {/if}
                 {#if c.lease_files && c.lease_files.length > 0 && c.status === 'active'}
@@ -306,13 +354,21 @@
             </div>
           {/each}
         </div>
+        <PaginationBar
+          itemLabel="crews"
+          loaded={app.crews.length}
+          total={app.crewsPage.total}
+          hasMore={app.crewsPage.has_more}
+          loading={app.crewsLoadingMore}
+          onload={() => app.loadMoreCrews()}
+        />
       {/if}
     </div>
 
     {#if showGrants}
       <div class="section-block">
         <div class="sec-head">
-          <strong>Active Standing Session Grants ({grants.length})</strong>
+          <strong>Active Standing Session Grants ({grantsPage.total || grants.length})</strong>
           {#if grants.length > 0}
             <button type="button" class="btn btn-sm btn-danger" onclick={revokeAllGrants}>Revoke All Grants</button>
           {/if}
@@ -329,6 +385,14 @@
               </div>
             {/each}
           </div>
+          <PaginationBar
+            itemLabel="grants"
+            loaded={grants.length}
+            total={grantsPage.total}
+            hasMore={grantsPage.has_more}
+            loading={grantsLoadingMore}
+            onload={loadMoreGrants}
+          />
         {/if}
       </div>
     {/if}

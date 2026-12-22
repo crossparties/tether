@@ -10,6 +10,7 @@ import (
 	"time"
 
 	tetherctx "github.com/crossparties/tether/internal/context"
+	"github.com/crossparties/tether/internal/core"
 	"github.com/crossparties/tether/internal/mcp"
 	"github.com/crossparties/tether/internal/safety"
 	"github.com/crossparties/tether/internal/ui"
@@ -257,12 +258,14 @@ func (r *Runner) ClearHistory() {
 	r.frozenSystemPrompt = ""
 	r.frozenTools = nil
 	r.frozenExtTools = nil
+	r.alwaysUseMCP = false
 	r.syncHooksReadOnlyExternalToolsLocked()
 	r.baselineRepoMapFiles = nil
 	r.activeFileHashes = nil
 	r.lastPromptMode = ""
 	r.lastTodoDigest = ""
 	r.pendingTailNotices = nil
+	r.resetStuckStreakLocked()
 	r.mu.Unlock()
 }
 
@@ -407,7 +410,11 @@ func (r *Runner) RunSideChat(ctx context.Context, question string) (string, erro
 	expandedQ := r.expandAtMentions(question)
 
 	var sysB strings.Builder
-	sysB.WriteString("You are answering an isolated, read-only /btw side-chat question inside Tether. Be concise and technical. Never modify files or state.")
+	btwVer := strings.TrimSpace(r.cfg.Version)
+	if btwVer == "" {
+		btwVer = core.AppVersion
+	}
+	fmt.Fprintf(&sysB, "You are answering an isolated, read-only /btw side-chat question inside Tether v%s. Be concise and technical. Never modify files or state.", btwVer)
 	if mainSnap != "" {
 		sysB.WriteString("\n\n<main_context_snapshot read_only=\"true\">\n")
 		sysB.WriteString(mainSnap)
@@ -422,11 +429,16 @@ func (r *Runner) RunSideChat(ctx context.Context, question string) (string, erro
 	readOnlyTools := r.btwReadOnlyTools(question, mainSnap)
 	const maxBtwSteps = 6
 	for step := 0; step < maxBtwSteps; step++ {
-		msg, _, err := r.callAPIWithFailoverUsageID(callCtx, "btw", messages, readOnlyTools, nil, nil)
+		// On the final step omit tools so the model synthesizes an answer instead of erroring out.
+		stepTools := readOnlyTools
+		if step == maxBtwSteps-1 {
+			stepTools = nil
+		}
+		msg, _, err := r.callAPIWithFailoverUsageID(callCtx, "btw", messages, stepTools, nil, nil)
 		if err != nil {
 			return "", err
 		}
-		if len(msg.ToolCalls) == 0 {
+		if len(msg.ToolCalls) == 0 || step == maxBtwSteps-1 {
 			r.mu.Lock()
 			r.lastBtwQuestion = question
 			r.lastBtwAnswer = msg.Content
@@ -435,15 +447,10 @@ func (r *Runner) RunSideChat(ctx context.Context, question string) (string, erro
 		}
 		messages = append(messages, msg)
 		for _, tc := range msg.ToolCalls {
-			if !isBtwAllowedTool(tc.Function.Name) {
-				messages = append(messages, chatMessage{
-					Role:       "tool",
-					ToolCallID: tc.ID,
-					Content:    fmt.Sprintf("DENIED BY TETHER GUARD: mutating/unsupported tool %q is strictly forbidden in /btw side-chat.", tc.Function.Name),
-				})
-				continue
+			out, ok := r.execBtwToolCall(callCtx, tc)
+			if !ok {
+				out = fmt.Sprintf("DENIED BY TETHER GUARD: mutating/unsupported tool %q is strictly forbidden in /btw side-chat.", tc.Function.Name)
 			}
-			out, _ := r.mcp.CallTool(tc.Function.Name, json.RawMessage(tc.Function.Arguments))
 			messages = append(messages, chatMessage{
 				Role:       "tool",
 				ToolCallID: tc.ID,
@@ -454,12 +461,25 @@ func (r *Runner) RunSideChat(ctx context.Context, question string) (string, erro
 	return "", fmt.Errorf("/btw exceeded max read-only tool steps (%d)", maxBtwSteps)
 }
 
-func isBtwAllowedTool(name string) bool {
-	switch name {
-	case "read_file", "glob", "grep", "kb_search":
-		return true
+func (r *Runner) execBtwToolCall(ctx context.Context, tc toolCall) (string, bool) {
+	if isBtwAllowedTool(tc.Function.Name) {
+		out, _ := r.mcp.CallTool(tc.Function.Name, json.RawMessage(tc.Function.Arguments))
+		return out, true
 	}
-	return false
+	if r.isReadOnlyExternalTool(tc.Function.Name) {
+		extTool, extMgr, ok := r.resolveFrozenExternalTool(tc.Function.Name)
+		if !ok || extMgr == nil {
+			return "", false
+		}
+		if allowed, authErr := r.mcp.AuthorizeExternalTool(tc.Function.Name, extTool.ServerName, extTool.OriginalName, true, json.RawMessage(tc.Function.Arguments)); !allowed {
+			return authErr, true
+		}
+		var argMap map[string]any
+		_ = json.Unmarshal([]byte(tc.Function.Arguments), &argMap)
+		out, _ := extMgr.CallTool(ctx, tc.Function.Name, argMap)
+		return out, true
+	}
+	return "", false
 }
 
 func (r *Runner) btwReadOnlyTools(question, mainSnap string) []openAITool {
@@ -476,12 +496,22 @@ func (r *Runner) btwReadOnlyTools(question, mainSnap string) []openAITool {
 			tools = append(tools, toOpenAITool(t))
 		}
 	}
+	r.mu.RLock()
+	for _, et := range r.frozenExtTools {
+		if et.ReadOnly {
+			tools = append(tools, externalToOpenAITool(et))
+		}
+	}
+	r.mu.RUnlock()
 	return tools
 }
 
 func looksLikeCodeInspectionQuery(q string) bool {
 	low := strings.ToLower(q)
-	for _, kw := range []string{"file", "read", "grep", "search", "code", "func", "where", "how does", "line"} {
+	for _, kw := range []string{
+		"file", "read", "grep", "search", "code", "func", "where", "how does", "line",
+		"cek", "cari", "fungsi", "baris", "kode", "dimana", "di mana", "alur", "simbol", "struktur",
+	} {
 		if strings.Contains(low, kw) {
 			return true
 		}
@@ -491,33 +521,36 @@ func looksLikeCodeInspectionQuery(q string) bool {
 
 func (r *Runner) snapshotMainHistoryTail() string {
 	r.mu.RLock()
-	if len(r.history) <= 1 {
-		r.mu.RUnlock()
-		return ""
-	}
 	cp := make([]chatMessage, len(r.history))
 	copy(cp, r.history)
+	livePhase := r.activityPhase
+	liveDetail := strings.TrimSpace(r.activityDetail)
 	r.mu.RUnlock()
 
-	start := 1
-	if len(cp)-start > 8 {
-		start = len(cp) - 8
-	}
 	var b strings.Builder
-	for i := start; i < len(cp); i++ {
-		m := cp[i]
-		content := clipTextRunes(strings.TrimSpace(m.Content), 500)
-		if content == "" && len(m.ToolCalls) > 0 {
-			var names []string
-			for _, tc := range m.ToolCalls {
-				names = append(names, tc.Function.Name)
+	if len(cp) > 1 {
+		start := 1
+		if len(cp)-start > 8 {
+			start = len(cp) - 8
+		}
+		for i := start; i < len(cp); i++ {
+			m := cp[i]
+			content := clipTextRunes(strings.TrimSpace(m.Content), 500)
+			if content == "" && len(m.ToolCalls) > 0 {
+				var names []string
+				for _, tc := range m.ToolCalls {
+					names = append(names, tc.Function.Name)
+				}
+				content = "tool_calls: " + strings.Join(names, ", ")
 			}
-			content = "tool_calls: " + strings.Join(names, ", ")
+			if content == "" {
+				continue
+			}
+			fmt.Fprintf(&b, "[%s] %s\n", m.Role, content)
 		}
-		if content == "" {
-			continue
-		}
-		fmt.Fprintf(&b, "[%s] %s\n", m.Role, content)
+	}
+	if liveDetail != "" {
+		fmt.Fprintf(&b, "[live_activity] %s: %s\n", livePhase, clipTextRunes(liveDetail, 240))
 	}
 	return strings.TrimRight(b.String(), "\n")
 }

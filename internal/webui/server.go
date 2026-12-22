@@ -12,16 +12,14 @@ import (
 	"net/http"
 	"os"
 	"path"
-	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/crossparties/tether/internal/core"
 	"github.com/crossparties/tether/internal/harness"
 	"github.com/crossparties/tether/internal/mcp"
-	"github.com/crossparties/tether/internal/safety"
 	"github.com/crossparties/tether/internal/snapshot"
 )
 
@@ -30,11 +28,15 @@ var distFS embed.FS
 
 // Config configures the local Tether web server.
 type Config struct {
-	Engine       *core.Engine
-	Runner       *harness.Runner
-	RunnerConfig harness.Config
-	Port         int
-	Version      string
+	Engine            *core.Engine
+	Runner            *harness.Runner
+	RunnerConfig      harness.Config
+	Port              int
+	Version           string
+	MaxWarmWorkspaces int
+	MaxInFlightPerKey int
+	WarmCacheEnabled  bool
+	WarmSweepInterval time.Duration
 }
 
 type approvalReply struct {
@@ -45,6 +47,7 @@ type approvalReply struct {
 
 type pendingApproval struct {
 	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id,omitempty"`
 	Tool        string `json:"tool"`
 	Path        string `json:"path,omitempty"`
 	Command     string `json:"command,omitempty"`
@@ -69,12 +72,13 @@ type pendingApproval struct {
 type Server struct {
 	lifecycleMu sync.Mutex
 
-	stateMu       sync.RWMutex
-	engine        *core.Engine
-	runner        *harness.Runner
-	registry      *mcp.ClientRegistry
+	slotsMu       sync.RWMutex
+	slots         map[string]*WorkspaceSlot
+	defaultSlotID string
+	maxWarmSlots  int
+
 	baseRunnerCfg harness.Config
-	ownsWorkspace bool
+	keyGate       *harness.KeyGate
 	version       string
 
 	hub *EventHub
@@ -85,22 +89,10 @@ type Server struct {
 	sessions       map[string]*sessionState
 	boundPort      int
 
-	turnMu           sync.Mutex
-	activeTurnCtx    context.Context
-	activeTurnCancel context.CancelFunc
-	activeTurnID     string
-	activeTurnDone   chan struct{}
+	approvalSeq atomic.Int64
 
-	approvalMu       sync.Mutex
-	pendingApprovals map[string]*pendingApproval
-	approvalSeq      int64
-
-	termMu       sync.Mutex
-	termCleanups map[uint64]func()
-	termSeq      uint64
-
-	mcpTestMu sync.Mutex
-	testedMCP map[string]string
+	warmCacheEnabled atomic.Bool
+	warmStop         func()
 
 	mux        *http.ServeMux
 	handler    http.Handler
@@ -128,30 +120,67 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	ver := strings.TrimSpace(cfg.Version)
 	if ver == "" {
-		ver = "0.3.0"
+		ver = core.AppVersion
 	}
+
+	maxWarm := cfg.MaxWarmWorkspaces
+	if maxWarm <= 0 {
+		maxWarm = DefaultMaxWarmWorkspaces
+	}
+	if maxWarm > maxAllowedWarmWorkspaces {
+		maxWarm = maxAllowedWarmWorkspaces
+	}
+
+	gate := cfg.RunnerConfig.SharedKeyGate
+	if gate == nil {
+		maxInFlight := cfg.MaxInFlightPerKey
+		if maxInFlight <= 0 {
+			maxInFlight = cfg.RunnerConfig.MaxInFlightPerKey
+		}
+		gate = harness.NewKeyGate(maxInFlight)
+	}
+
+	baseCfg := cfg.RunnerConfig
+	baseCfg.SharedKeyGate = gate
+	if strings.TrimSpace(baseCfg.Version) == "" {
+		baseCfg.Version = ver
+	}
+	if strings.TrimSpace(baseCfg.Runtime) == "" {
+		baseCfg.Runtime = "web"
+	}
+
 	run := cfg.Runner
 	if run == nil {
-		run = harness.NewRunner(cfg.Engine, cfg.RunnerConfig)
+		run = harness.NewRunner(cfg.Engine, baseCfg)
+	} else {
+		run.SetKeyGate(gate)
 	}
+
+	initialSlot := newWorkspaceSlot(cfg.Engine, run, mcp.NewClientRegistry(cfg.Engine.Workspace), false)
 
 	s := &Server{
-		engine:           cfg.Engine,
-		runner:           run,
-		registry:         mcp.NewClientRegistry(cfg.Engine.Workspace),
-		baseRunnerCfg:    cfg.RunnerConfig,
-		version:          ver,
-		hub:              NewEventHub(sseRingCapacity),
-		bootstrapToken:   tok,
-		sessions:         make(map[string]*sessionState),
-		boundPort:        cfg.Port,
-		pendingApprovals: make(map[string]*pendingApproval),
-		termCleanups:     make(map[uint64]func()),
-		testedMCP:        make(map[string]string),
-		shutdownCh:       make(chan struct{}),
+		slots:          map[string]*WorkspaceSlot{initialSlot.ID: initialSlot},
+		defaultSlotID:  initialSlot.ID,
+		maxWarmSlots:   maxWarm,
+		baseRunnerCfg:  baseCfg,
+		keyGate:        gate,
+		version:        ver,
+		hub:            NewEventHub(sseRingCapacity),
+		bootstrapToken: tok,
+		sessions:       make(map[string]*sessionState),
+		boundPort:      cfg.Port,
+		shutdownCh:     make(chan struct{}),
 	}
+	s.warmCacheEnabled.Store(cfg.WarmCacheEnabled)
 
-	s.bindRunner(run)
+	initialSlot.bindRunner(s)
+	// Lazy non-blocking retention prune for .tether/telemetry.db (never runs in `tether hook`).
+	if cfg.Engine != nil {
+		go func(e *core.Engine) {
+			_, _ = e.PruneTelemetry(core.DefaultTelemetryRetentionDays, core.DefaultTelemetryMaxRowsPerThread)
+		}(cfg.Engine)
+	}
+	s.warmStop = s.startWarmCacheScheduler(cfg.WarmSweepInterval)
 	s.mux = s.buildMux()
 	s.handler = s.authMiddleware(s.mux)
 	return s, nil
@@ -222,13 +251,33 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.shutdownOnce.Do(func() {
 		close(s.shutdownCh)
 	})
-	s.abortPendingApprovals("server shutting down")
+	if s.warmStop != nil {
+		s.warmStop()
+	}
+
+	s.slotsMu.RLock()
+	allSlots := make([]*WorkspaceSlot, 0, len(s.slots))
+	for _, sl := range s.slots {
+		allSlots = append(allSlots, sl)
+	}
+	s.slotsMu.RUnlock()
+
+	for _, sl := range allSlots {
+		sl.abortPendingApprovals(s, "server shutting down")
+	}
 
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
 
-	s.abortActiveChat("server shutting down")
-	s.closeAllTerminals()
+	var wg sync.WaitGroup
+	for _, sl := range allSlots {
+		wg.Add(1)
+		go func(slot *WorkspaceSlot) {
+			defer wg.Done()
+			slot.close(s, "server shutting down")
+		}(sl)
+	}
+	wg.Wait()
 	s.hub.Close()
 
 	s.listenMu.Lock()
@@ -246,267 +295,39 @@ func (s *Server) Shutdown(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
-
-	s.stateMu.RLock()
-	owns := s.ownsWorkspace
-	run := s.runner
-	eng := s.engine
-	s.stateMu.RUnlock()
-	if owns {
-		if run != nil {
-			_ = run.Close()
-		}
-		if eng != nil {
-			_ = eng.Close()
-		}
-	}
 	return errors.Join(errs...)
 }
 
 func (s *Server) activeState() (*core.Engine, *harness.Runner) {
-	s.stateMu.RLock()
-	defer s.stateMu.RUnlock()
-	return s.engine, s.runner
+	return s.defaultSlot().activeState()
 }
 
 func (s *Server) activeRegistry() *mcp.ClientRegistry {
-	s.stateMu.RLock()
-	defer s.stateMu.RUnlock()
-	return s.registry
-}
-
-func (s *Server) bindRunner(run *harness.Runner) {
-	if run == nil {
-		return
-	}
-	run.SetAutoApprovePolicy(run.DefaultAutoApprovePolicy())
-	run.SetAskPolicyWithReason(s.webAskPolicy)
-	run.SetOnEvent(s.handleRunnerEvent)
-}
-
-func (s *Server) handleRunnerEvent(kind, detail string) {
-	switch kind {
-	case "keys.switched", "stream.retry_reset", "condenser.ran", "crew.status", "crew.delta", "lease.updated", "stuck_detection":
-		s.hub.Publish(kind, detail)
-	}
-}
-
-func (s *Server) webAskPolicy(d mcp.Decision) (mcp.Verdict, string, bool) {
-	target := d.Path
-	if target == "" {
-		target = d.Command
-	}
-	if target == "" {
-		target = d.Label
-	}
-
-	risk, riskReason := safety.ClassifyRisk(d.Tool, target)
-	if d.Content != "" && (d.Tool == "write_file" || d.Tool == "edit_file") {
-		ws := "."
-		if eng, _ := s.activeState(); eng != nil && eng.Workspace != "" {
-			ws = eng.Workspace
-		}
-		if ok, specificReason := safety.IsRoutineWorkspaceEdit(d.Tool, target, d.Content, ws); !ok && strings.TrimSpace(specificReason) != "" {
-			riskReason = specificReason
-		}
-	}
-
-	var scopeHint string
-	if d.Command != "" {
-		if prefix := mcp.CommandPrefix(d.Command); prefix != "" {
-			scopeHint = fmt.Sprintf("commands starting with %q", prefix)
-		}
-	} else if d.Path != "" {
-		dir := filepath.ToSlash(filepath.Dir(d.Path))
-		if dir == "." || dir == "/" || dir == "" {
-			dir = filepath.ToSlash(d.Path)
-		}
-		scopeHint = fmt.Sprintf("changes under %q", dir)
-	}
-
-	actorID := strings.TrimSpace(d.ActorID)
-	if actorID == "" {
-		actorID = "main"
-	}
-	actorName := strings.TrimSpace(d.ActorName)
-	if actorName == "" {
-		if actorID == "main" {
-			actorName = "Main Agent"
-		} else {
-			actorName = actorID
-		}
-	}
-
-	s.turnMu.Lock()
-	turnCtx := s.activeTurnCtx
-	var turnDone <-chan struct{}
-	if s.activeTurnDone != nil {
-		turnDone = s.activeTurnDone
-	}
-	s.turnMu.Unlock()
-
-	if turnCtx != nil && turnCtx.Err() != nil {
-		return mcp.VerdictReject, "turn aborted", false
-	}
-	var turnCtxDone <-chan struct{}
-	if turnCtx != nil {
-		turnCtxDone = turnCtx.Done()
-	}
-
-	s.approvalMu.Lock()
-	s.approvalSeq++
-	id := fmt.Sprintf("apr-%d", s.approvalSeq)
-	req := &pendingApproval{
-		ID:          id,
-		Tool:        d.Tool,
-		Path:        d.Path,
-		Command:     d.Command,
-		Label:       d.Label,
-		Preview:     d.Preview,
-		FullPreview: d.FullPreview,
-		ScopeHint:   scopeHint,
-		Risk:        string(risk),
-		Reason:      riskReason,
-		ForceAsk:    d.ForceAsk,
-		ActorID:     actorID,
-		ActorName:   actorName,
-		BatchID:     d.BatchID,
-		BatchIndex:  d.BatchIndex,
-		BatchTotal:  d.BatchTotal,
-		CreatedAt:   time.Now().UTC().Format(time.RFC3339),
-		replyCh:     make(chan approvalReply, 1),
-	}
-	s.pendingApprovals[id] = req
-	s.approvalMu.Unlock()
-
-	defer func() {
-		s.approvalMu.Lock()
-		delete(s.pendingApprovals, id)
-		s.approvalMu.Unlock()
-	}()
-
-	s.hub.Publish("approval.required", req)
-
-	timer := time.NewTimer(15 * time.Minute)
-	defer timer.Stop()
-
-	select {
-	case rep := <-req.replyCh:
-		return rep.verdict, rep.reason, rep.ok
-	case <-turnCtxDone:
-		return mcp.VerdictReject, "turn aborted", false
-	case <-turnDone:
-		return mcp.VerdictReject, "turn aborted", false
-	case <-s.shutdownCh:
-		return mcp.VerdictReject, "server shutting down", false
-	case <-timer.C:
-		return mcp.VerdictReject, "approval timed out", false
-	}
+	return s.defaultSlot().activeRegistry()
 }
 
 func (s *Server) listPendingApprovals() []*pendingApproval {
-	s.approvalMu.Lock()
-	defer s.approvalMu.Unlock()
-	if len(s.pendingApprovals) == 0 {
-		return []*pendingApproval{}
-	}
-	out := make([]*pendingApproval, 0, len(s.pendingApprovals))
-	for _, req := range s.pendingApprovals {
-		out = append(out, req)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].ID < out[j].ID
-	})
-	return out
+	return s.defaultSlot().listPendingApprovals()
 }
 
 func (s *Server) abortPendingApprovals(reason string) {
-	s.approvalMu.Lock()
-	list := make([]*pendingApproval, 0, len(s.pendingApprovals))
-	for id, req := range s.pendingApprovals {
-		list = append(list, req)
-		delete(s.pendingApprovals, id)
-	}
-	s.approvalMu.Unlock()
-
-	for _, req := range list {
-		select {
-		case req.replyCh <- approvalReply{verdict: mcp.VerdictReject, reason: reason, ok: false}:
-		default:
-		}
-		s.hub.Publish("approval.resolved", map[string]any{
-			"id":      req.ID,
-			"verdict": "reject",
-			"reason":  reason,
-		})
-	}
+	s.defaultSlot().abortPendingApprovals(s, reason)
 }
 
 func (s *Server) abortActiveChat(reason string) bool {
-	s.abortPendingApprovals(reason)
-
-	s.turnMu.Lock()
-	cancel := s.activeTurnCancel
-	turnID := s.activeTurnID
-	done := s.activeTurnDone
-	s.turnMu.Unlock()
-
-	if cancel == nil {
-		return false
-	}
-	cancel()
-	s.abortPendingApprovals(reason)
-	if done != nil {
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			// Force-release turn slot if a tool or network call ignored context cancellation
-			s.turnMu.Lock()
-			if s.activeTurnID == turnID {
-				s.activeTurnCtx = nil
-				s.activeTurnCancel = nil
-				s.activeTurnID = ""
-				s.activeTurnDone = nil
-			}
-			s.turnMu.Unlock()
-			s.hub.Publish("chat.error", map[string]any{
-				"turn_id": turnID,
-				"error":   reason,
-			})
-		}
-	}
-	return true
+	return s.defaultSlot().abortActiveChat(s, reason)
 }
 
 func (s *Server) registerTerminalCleanup(fn func()) uint64 {
-	s.termMu.Lock()
-	defer s.termMu.Unlock()
-	s.termSeq++
-	id := s.termSeq
-	s.termCleanups[id] = fn
-	return id
+	return s.defaultSlot().registerTerminalCleanup(fn)
 }
 
 func (s *Server) unregisterTerminalCleanup(id uint64) {
-	s.termMu.Lock()
-	delete(s.termCleanups, id)
-	s.termMu.Unlock()
+	s.defaultSlot().unregisterTerminalCleanup(id)
 }
 
 func (s *Server) closeAllTerminals() {
-	s.termMu.Lock()
-	fns := make([]func(), 0, len(s.termCleanups))
-	for id, fn := range s.termCleanups {
-		fns = append(fns, fn)
-		delete(s.termCleanups, id)
-	}
-	s.termMu.Unlock()
-
-	for _, fn := range fns {
-		if fn != nil {
-			fn()
-		}
-	}
+	s.defaultSlot().closeAllTerminals()
 }
 
 func (s *Server) buildMux() *http.ServeMux {
@@ -521,83 +342,102 @@ func (s *Server) buildMux() *http.ServeMux {
 	mux.HandleFunc("GET /", s.handleSPAOrBootstrap)
 
 	// Auth API
-	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	mux.HandleFunc("GET /api/v1/health", s.withSlot(s.handleHealth))
 	mux.HandleFunc("GET /api/v1/auth/session", s.handleAuthSession)
 
 	// Multiplexed SSE & Pure-Go PTY WebSocket
 	mux.HandleFunc("GET /api/v1/events", s.handleEvents)
 	mux.HandleFunc("GET /api/v1/terminal/ws", s.handleTerminalWS)
 
-	// Setup, Keys & Project
-	mux.HandleFunc("GET /api/v1/setup/status", s.handleSetupStatus)
-	mux.HandleFunc("POST /api/v1/keys/probe", s.handleKeysProbe)
-	mux.HandleFunc("PUT /api/v1/keys", s.handleKeysPut)
-	mux.HandleFunc("GET /api/v1/project", s.handleProjectGet)
+	// Setup, Keys, Project & Multi-Workspace Pool
+	mux.HandleFunc("GET /api/v1/setup/status", s.withSlot(s.handleSetupStatus))
+	mux.HandleFunc("POST /api/v1/keys/probe", s.withSlot(s.handleKeysProbe))
+	mux.HandleFunc("PUT /api/v1/keys", s.withSlot(s.handleKeysPut))
+	mux.HandleFunc("GET /api/v1/project", s.withSlot(s.handleProjectGet))
 	mux.HandleFunc("POST /api/v1/project/open", s.handleProjectOpen)
-	mux.HandleFunc("GET /api/v1/project/browse", s.handleProjectBrowse)
+	mux.HandleFunc("GET /api/v1/project/browse", s.withSlot(s.handleProjectBrowse))
+	mux.HandleFunc("GET /api/v1/workspaces", s.handleWorkspacesList)
+	mux.HandleFunc("POST /api/v1/workspaces/open", s.handleWorkspacesOpen)
+	mux.HandleFunc("DELETE /api/v1/workspaces/{id}", s.handleWorkspacesDelete)
 
 	// Mounts, Files & Ignore
-	mux.HandleFunc("GET /api/v1/mounts", s.handleMountsList)
-	mux.HandleFunc("PATCH /api/v1/mounts/mode", s.handleMountsModePatch)
-	mux.HandleFunc("GET /api/v1/files/content", s.handleFileContent)
-	mux.HandleFunc("GET /api/v1/ignore", s.handleIgnoreGet)
-	mux.HandleFunc("POST /api/v1/ignore", s.handleIgnorePost)
-	mux.HandleFunc("POST /api/v1/ignore/test", s.handleIgnoreTest)
-	mux.HandleFunc("POST /api/v1/ignore/convert-gitignore", s.handleIgnoreConvertGitignore)
+	mux.HandleFunc("GET /api/v1/mounts", s.withSlot(s.handleMountsList))
+	mux.HandleFunc("PATCH /api/v1/mounts/mode", s.withSlot(s.handleMountsModePatch))
+	mux.HandleFunc("GET /api/v1/files/content", s.withSlot(s.handleFileContent))
+	mux.HandleFunc("GET /api/v1/ignore", s.withSlot(s.handleIgnoreGet))
+	mux.HandleFunc("POST /api/v1/ignore", s.withSlot(s.handleIgnorePost))
+	mux.HandleFunc("POST /api/v1/ignore/test", s.withSlot(s.handleIgnoreTest))
+	mux.HandleFunc("POST /api/v1/ignore/convert-gitignore", s.withSlot(s.handleIgnoreConvertGitignore))
 
 	// Chat, Threads & Side-chat
-	mux.HandleFunc("GET /api/v1/threads", s.handleThreadsList)
-	mux.HandleFunc("POST /api/v1/threads", s.handleThreadsCreateOrSelect)
-	mux.HandleFunc("GET /api/v1/threads/{id}/events", s.handleThreadEvents)
-	mux.HandleFunc("POST /api/v1/chat/send", s.handleChatSend)
-	mux.HandleFunc("POST /api/v1/chat/abort", s.handleChatAbort)
-	mux.HandleFunc("POST /api/v1/chat/btw", s.handleChatBtw)
-	mux.HandleFunc("POST /api/v1/chat/btw/promote", s.handleChatBtwPromote)
-	mux.HandleFunc("POST /api/v1/chat/btw/pin", s.handleChatBtwPin)
-	mux.HandleFunc("GET /api/v1/chat/approvals", s.handleChatApprovalsList)
-	mux.HandleFunc("POST /api/v1/chat/approval", s.handleChatApproval)
-	mux.HandleFunc("POST /api/v1/chat/compact", s.handleChatCompact)
+	mux.HandleFunc("GET /api/v1/threads", s.withSlot(s.handleThreadsList))
+	mux.HandleFunc("POST /api/v1/threads", s.withSlot(s.handleThreadsCreateOrSelect))
+	mux.HandleFunc("GET /api/v1/threads/{id}/events", s.withSlot(s.handleThreadEvents))
+	mux.HandleFunc("POST /api/v1/chat/send", s.withSlot(s.handleChatSend))
+	mux.HandleFunc("POST /api/v1/chat/abort", s.withSlot(s.handleChatAbort))
+	mux.HandleFunc("POST /api/v1/chat/btw", s.withSlot(s.handleChatBtw))
+	mux.HandleFunc("POST /api/v1/chat/btw/promote", s.withSlot(s.handleChatBtwPromote))
+	mux.HandleFunc("POST /api/v1/chat/btw/pin", s.withSlot(s.handleChatBtwPin))
+	mux.HandleFunc("GET /api/v1/chat/approvals", s.withSlot(s.handleChatApprovalsList))
+	mux.HandleFunc("POST /api/v1/chat/approval", s.withSlot(s.handleChatApproval))
+	mux.HandleFunc("POST /api/v1/chat/compact", s.withSlot(s.handleChatCompact))
 
 	// Crews
-	mux.HandleFunc("GET /api/v1/crews", s.handleCrewsList)
-	mux.HandleFunc("GET /api/v1/crews/{id}/messages", s.handleCrewMessages)
-	mux.HandleFunc("POST /api/v1/crews/{id}/abort", s.handleCrewAbort)
-	mux.HandleFunc("POST /api/v1/crews/{id}/release-lock", s.handleCrewReleaseLock)
+	mux.HandleFunc("GET /api/v1/crews", s.withSlot(s.handleCrewsList))
+	mux.HandleFunc("GET /api/v1/crews/{id}/messages", s.withSlot(s.handleCrewMessages))
+	mux.HandleFunc("POST /api/v1/crews/{id}/abort", s.withSlot(s.handleCrewAbort))
+	mux.HandleFunc("POST /api/v1/crews/{id}/release-lock", s.withSlot(s.handleCrewReleaseLock))
 
 	// Diffs & Safe 1-Click Undo
-	mux.HandleFunc("GET /api/v1/diffs", s.handleDiffsGet)
-	mux.HandleFunc("POST /api/v1/diffs/undo-turn", s.handleDiffsUndoTurn)
-	mux.HandleFunc("POST /api/v1/diffs/undo-file", s.handleDiffsUndoFile)
-	mux.HandleFunc("POST /api/v1/diffs/undo-crew", s.handleDiffsUndoCrew)
+	mux.HandleFunc("GET /api/v1/diffs", s.withSlot(s.handleDiffsGet))
+	mux.HandleFunc("POST /api/v1/diffs/undo-turn", s.withSlot(s.handleDiffsUndoTurn))
+	mux.HandleFunc("POST /api/v1/diffs/undo-file", s.withSlot(s.handleDiffsUndoFile))
+	mux.HandleFunc("POST /api/v1/diffs/undo-crew", s.withSlot(s.handleDiffsUndoCrew))
 
 	// Plan, Todos, Tokens & Grants
-	mux.HandleFunc("GET /api/v1/plan", s.handlePlanGet)
-	mux.HandleFunc("PUT /api/v1/plan", s.handlePlanPut)
-	mux.HandleFunc("POST /api/v1/plan/start-building", s.handlePlanStartBuilding)
-	mux.HandleFunc("GET /api/v1/todos", s.handleTodosList)
-	mux.HandleFunc("GET /api/v1/tokens", s.handleTokensGet)
-	mux.HandleFunc("GET /api/v1/grants", s.handleGrantsList)
-	mux.HandleFunc("DELETE /api/v1/grants", s.handleGrantsDelete)
+	mux.HandleFunc("GET /api/v1/plan", s.withSlot(s.handlePlanGet))
+	mux.HandleFunc("PUT /api/v1/plan", s.withSlot(s.handlePlanPut))
+	mux.HandleFunc("POST /api/v1/plan/start-building", s.withSlot(s.handlePlanStartBuilding))
+	mux.HandleFunc("GET /api/v1/todos", s.withSlot(s.handleTodosList))
+	mux.HandleFunc("GET /api/v1/tokens", s.withSlot(s.handleTokensGet))
+	mux.HandleFunc("GET /api/v1/telemetry/summary", s.withSlot(s.handleTelemetrySummary))
+	mux.HandleFunc("GET /api/v1/telemetry/traces", s.withSlot(s.handleTelemetryTraces))
+	mux.HandleFunc("POST /api/v1/telemetry/prune", s.withSlot(s.handleTelemetryPrune))
+	mux.HandleFunc("GET /api/v1/cache/status", s.withSlot(s.handleCacheStatus))
+	mux.HandleFunc("POST /api/v1/cache/reindex", s.withSlot(s.handleCacheReindex))
+	mux.HandleFunc("GET /api/v1/grants", s.withSlot(s.handleGrantsList))
+	mux.HandleFunc("DELETE /api/v1/grants", s.withSlot(s.handleGrantsDelete))
 
 	// Customize (/mcp, /skills, /memory), Settings & Doctor
-	mux.HandleFunc("GET /api/v1/mcp", s.handleMCPList)
-	mux.HandleFunc("POST /api/v1/mcp", s.handleMCPCreate)
-	mux.HandleFunc("PATCH /api/v1/mcp/{name}", s.handleMCPPatch)
-	mux.HandleFunc("DELETE /api/v1/mcp/{name}", s.handleMCPDelete)
-	mux.HandleFunc("POST /api/v1/mcp/test", s.handleMCPTest)
-	mux.HandleFunc("POST /api/v1/mcp/import", s.handleMCPImport)
-	mux.HandleFunc("POST /api/v1/mcp/{name}/toggle", s.handleMCPToggle)
+	mux.HandleFunc("GET /api/v1/mcp", s.withSlot(s.handleMCPList))
+	mux.HandleFunc("POST /api/v1/mcp", s.withSlot(s.handleMCPCreate))
+	mux.HandleFunc("PATCH /api/v1/mcp/{name}", s.withSlot(s.handleMCPPatch))
+	mux.HandleFunc("DELETE /api/v1/mcp/{name}", s.withSlot(s.handleMCPDelete))
+	mux.HandleFunc("POST /api/v1/mcp/test", s.withSlot(s.handleMCPTest))
+	mux.HandleFunc("POST /api/v1/mcp/import", s.withSlot(s.handleMCPImport))
+	mux.HandleFunc("POST /api/v1/mcp/resync", s.withSlot(s.handleMCPResync))
+	mux.HandleFunc("POST /api/v1/mcp/{name}/toggle", s.withSlot(s.handleMCPToggle))
 
-	mux.HandleFunc("GET /api/v1/skills", s.handleSkillsList)
-	mux.HandleFunc("PUT /api/v1/skills", s.handleSkillsPut)
-	mux.HandleFunc("GET /api/v1/memory", s.handleMemoryGet)
-	mux.HandleFunc("POST /api/v1/memory", s.handleMemoryPost)
-	mux.HandleFunc("DELETE /api/v1/memory", s.handleMemoryDelete)
-	mux.HandleFunc("GET /api/v1/settings", s.handleSettingsGet)
-	mux.HandleFunc("PUT /api/v1/settings", s.handleSettingsPut)
-	mux.HandleFunc("POST /api/v1/doctor", s.handleDoctorPost)
+	mux.HandleFunc("GET /api/v1/skills", s.withSlot(s.handleSkillsList))
+	mux.HandleFunc("PUT /api/v1/skills", s.withSlot(s.handleSkillsPut))
+	mux.HandleFunc("GET /api/v1/memory", s.withSlot(s.handleMemoryGet))
+	mux.HandleFunc("POST /api/v1/memory", s.withSlot(s.handleMemoryPost))
+	mux.HandleFunc("DELETE /api/v1/memory", s.withSlot(s.handleMemoryDelete))
+	mux.HandleFunc("GET /api/v1/settings", s.withSlot(s.handleSettingsGet))
+	mux.HandleFunc("PUT /api/v1/settings", s.withSlot(s.handleSettingsPut))
+	mux.HandleFunc("POST /api/v1/doctor", s.withSlot(s.handleDoctorPost))
 
 	return mux
+}
+
+func (s *Server) withSlot(h func(*WorkspaceSlot, http.ResponseWriter, *http.Request)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		slot, ok := s.slotForRequest(w, r)
+		if !ok {
+			return
+		}
+		h(slot, w, r)
+	}
 }
 
 func (s *Server) handleSPAOrBootstrap(w http.ResponseWriter, r *http.Request) {
@@ -638,106 +478,15 @@ func (s *Server) handleSPAOrBootstrap(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) activeSnapshotStore() *snapshot.Store {
-	eng, _ := s.activeState()
-	if eng == nil {
-		return nil
-	}
-	return snapshot.New(eng.Workspace)
+	return s.defaultSlot().snapshotStore()
 }
 
 func (s *Server) startChatTurn(prompt, threadID string) (string, error) {
-	s.lifecycleMu.Lock()
-	defer s.lifecycleMu.Unlock()
-
-	select {
-	case <-s.shutdownCh:
-		return "", fmt.Errorf("server is shutting down")
-	default:
-	}
-
-	s.turnMu.Lock()
-	if s.activeTurnCancel != nil {
-		s.turnMu.Unlock()
-		return "", errTurnAlreadyActive
-	}
-
-	eng, run := s.activeState()
-	if eng == nil || run == nil {
-		s.turnMu.Unlock()
+	slot := s.defaultSlot()
+	if slot == nil {
 		return "", fmt.Errorf("workspace runner unavailable")
 	}
-	targetThread := strings.TrimSpace(threadID)
-	if targetThread == "" {
-		targetThread = run.ThreadID()
-	}
-	if targetThread != "" && (targetThread != run.ThreadID() || !run.HasHistory()) {
-		if err := run.LoadThread(targetThread); err != nil {
-			s.turnMu.Unlock()
-			return "", err
-		}
-	}
-
-	turnCtx, cancel := context.WithCancel(context.Background())
-	turnDone := make(chan struct{})
-	turnID := fmt.Sprintf("web-%d", time.Now().UTC().UnixNano())
-	s.activeTurnCtx = turnCtx
-	s.activeTurnCancel = cancel
-	s.activeTurnID = turnID
-	s.activeTurnDone = turnDone
-	activeThread := run.ThreadID()
-	s.turnMu.Unlock()
-	go func() {
-		var releaseOnce sync.Once
-		releaseTurn := func() {
-			releaseOnce.Do(func() {
-				cancel()
-				s.turnMu.Lock()
-				if s.activeTurnID == turnID {
-					s.activeTurnCtx = nil
-					s.activeTurnCancel = nil
-					s.activeTurnID = ""
-					s.activeTurnDone = nil
-				}
-				s.turnMu.Unlock()
-				close(turnDone)
-			})
-		}
-		defer releaseTurn()
-
-		onDelta := func(kind, text string) {
-			switch kind {
-			case "content", "reasoning", "endstep":
-				s.hub.Publish("chat.delta", map[string]any{
-					"thread_id": activeThread,
-					"turn_id":   turnID,
-					"kind":      kind,
-					"text":      text,
-				})
-			}
-		}
-
-		reply, err := run.RunWithOutputStream(turnCtx, prompt, io.Discard, onDelta)
-		// Release active turn state before publishing chat.done / chat.error so
-		// immediate follow-up prompts dispatched by the client never race with a stale activeTurnCancel.
-		releaseTurn()
-		if err != nil {
-			s.hub.Publish("chat.error", map[string]any{
-				"thread_id": activeThread,
-				"turn_id":   turnID,
-				"error":     err.Error(),
-			})
-		} else {
-			s.hub.Publish("chat.done", map[string]any{
-				"thread_id": activeThread,
-				"turn_id":   turnID,
-				"reply":     reply,
-			})
-		}
-		s.hub.Publish("diff.updated", map[string]any{"thread_id": activeThread})
-		s.hub.Publish("todo.updated", map[string]any{"thread_id": activeThread})
-	}()
-
-	return turnID, nil
+	return slot.startChatTurn(s, prompt, threadID)
 }
 
 var errTurnAlreadyActive = errors.New("chat turn already in progress")

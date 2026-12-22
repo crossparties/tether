@@ -1,25 +1,56 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { apiFetch } from '../../lib/api';
+  import {
+    buildOffsetQuery,
+    emptyOffsetMeta,
+    mergeUniqueByKey,
+    refreshWindowLimit,
+    type OffsetPageMeta,
+  } from '../../lib/pagination';
   import { app } from '../../lib/store.svelte';
   import type { SkillView } from '../../lib/types';
   import CodeEditor from '../CodeEditor.svelte';
   import EmptyState from '../ui/EmptyState.svelte';
+  import PaginationBar from '../ui/PaginationBar.svelte';
 
   let skills = $state<SkillView[]>([]);
+  let skillsPage = $state<OffsetPageMeta>(emptyOffsetMeta(30));
+  let skillsLoadingMore = $state(false);
   let selectedSkill = $state('');
   let skillDraft = $state('');
   let newSkillName = $state('');
   let skillBusy = $state(false);
 
   async function loadSkills() {
-    const res = await apiFetch<{ skills: SkillView[] }>('/api/v1/skills').catch(() => null);
+    const limit = refreshWindowLimit(skills.length, 30, 200);
+    const res = await apiFetch<{ skills: SkillView[]; page?: OffsetPageMeta }>(
+      `/api/v1/skills${buildOffsetQuery({ limit, offset: 0 })}`
+    ).catch(() => null);
     if (res) {
       skills = res.skills ?? [];
+      skillsPage = res.page ?? { total: skills.length, limit, offset: 0, has_more: false };
       if (!selectedSkill && skills.length > 0) {
         selectedSkill = skills[0].name;
         skillDraft = skills[0].content;
       }
+    }
+  }
+
+  async function loadMoreSkills() {
+    if (skillsLoadingMore || !skillsPage.has_more) return;
+    skillsLoadingMore = true;
+    try {
+      const offset = skills.length;
+      const res = await apiFetch<{ skills: SkillView[]; page?: OffsetPageMeta }>(
+        `/api/v1/skills${buildOffsetQuery({ limit: 30, offset })}`
+      ).catch(() => null);
+      if (res) {
+        skills = mergeUniqueByKey(skills, res.skills ?? [], (s) => s.name);
+        skillsPage = res.page ?? { total: skills.length, limit: 30, offset, has_more: false };
+      }
+    } finally {
+      skillsLoadingMore = false;
     }
   }
 
@@ -93,6 +124,15 @@
               {/if}
             </button>
           {/each}
+          <PaginationBar
+            itemLabel="skills"
+            compact={true}
+            loaded={skills.length}
+            total={skillsPage.total}
+            hasMore={skillsPage.has_more}
+            loading={skillsLoadingMore}
+            onload={loadMoreSkills}
+          />
         {/if}
       </div>
     </section>

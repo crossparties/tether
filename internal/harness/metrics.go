@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/crossparties/tether/internal/core"
 )
 
 const defaultContextWindowTokens = 128000
@@ -117,6 +119,39 @@ func (t *UsageTracker) Snapshot() map[string]UsageMetrics {
 		out[k] = *v
 	}
 	return out
+}
+
+// SeedFromAggregates hydrates UsageTracker from persisted .tether/telemetry.db totals
+// without overwriting live entries that already have newer calls.
+func (t *UsageTracker) SeedFromAggregates(aggs []core.UsageAggregate) {
+	if t == nil || len(aggs) == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, a := range aggs {
+		id := strings.TrimSpace(a.UsageID)
+		if id == "" {
+			continue
+		}
+		if cur := t.entries[id]; cur != nil && cur.Calls >= a.Calls {
+			continue
+		}
+		t.entries[id] = &UsageMetrics{
+			UsageID:          id,
+			Calls:            a.Calls,
+			PromptTokens:     a.PromptTokens,
+			CachedTokens:     a.CachedTokens,
+			MissTokens:       a.MissTokens,
+			CompletionTokens: a.CompletionTokens,
+			LastTurnTokens:   a.LastTurnTokens,
+			LastCacheHit:     a.LastCacheHit,
+			LastCacheMiss:    a.LastCacheMiss,
+			LastTTFTMs:       a.LastTTFTMs,
+			ContextPressure:  a.ContextPressure,
+			CacheHitRatio:    a.CacheHitRatio,
+		}
+	}
 }
 
 // Reset clears metrics for usageID (or all entries if usageID == "").

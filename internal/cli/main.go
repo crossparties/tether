@@ -25,7 +25,7 @@ import (
 	"github.com/crossparties/tether/internal/ui"
 )
 
-const version = "0.3.0"
+const version = core.AppVersion
 
 func Main() {
 	if len(os.Args) < 2 {
@@ -58,7 +58,7 @@ func Main() {
 		cmdRun(append([]string{"--tui"}, os.Args[2:]...))
 	case "run", "agent", "chat":
 		cmdRun(os.Args[2:])
-	case "version":
+	case "version", "--version", "-v", "-version":
 		fmt.Printf("tether v%s\n", ui.Bold(version))
 	case "help", "--help", "-h":
 		printUsage()
@@ -508,10 +508,21 @@ func cmdRun(args []string) {
 		_ = harness.SaveAPIKey(resolved.Provider, cfg.APIKey)
 	}
 
+	prompt := strings.TrimSpace(strings.Join(promptParts, " "))
+	cfg.Version = version
+	if prompt == "" {
+		if useTUI || (ui.IsTerminal(os.Stdin) && ui.IsTerminalFile(os.Stdout) && os.Getenv("TETHER_LEGACY_REPL") != "1") {
+			cfg.Runtime = "tui"
+		} else {
+			cfg.Runtime = "repl"
+		}
+	} else {
+		cfg.Runtime = "cli"
+	}
+
 	runner := harness.NewRunner(engine, cfg)
 	_ = runner.LoadThread(engine.SessionID)
 	defer func() { _ = runner.Close() }()
-	prompt := strings.TrimSpace(strings.Join(promptParts, " "))
 	if prompt == "" {
 		if useTUI || (ui.IsTerminal(os.Stdin) && ui.IsTerminalFile(os.Stdout) && os.Getenv("TETHER_LEGACY_REPL") != "1") {
 			bridge := buildTUIBridge(runner, engine)
@@ -571,6 +582,9 @@ func buildTUIBridge(runner *harness.Runner, engine *core.Engine) *tui.AgentBridg
 		Undo:           runner.UndoTurn,
 		StatusSummary:  runner.StatusSummary,
 		TokensSummary:  runner.TokensSummary,
+		UsageSummary:   runner.UsageObservatorySummary,
+		InspectDB:      runner.InspectDBSummary,
+		TelemetryBadge: runner.TelemetryBadge,
 		Compact: func(ctx context.Context) (string, error) {
 			res, err := runner.CondenseHistory(ctx, true)
 			if err != nil {

@@ -1,34 +1,71 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { apiFetch } from '../lib/api';
   import { renderMarkdown } from '../lib/markdown';
+  import {
+    buildCursorQuery,
+    emptyCursorMeta,
+    prependUniqueByKey,
+    type CursorPageMeta,
+  } from '../lib/pagination';
   import { app } from '../lib/store.svelte';
   import type { ConversationEvent, CrewSession } from '../lib/types';
+  import PaginationBar from './ui/PaginationBar.svelte';
 
   let { crewId }: { crewId: string } = $props();
 
   let crewDetail = $state<CrewSession | null>(null);
   let messages = $state<ConversationEvent[]>([]);
+  let page = $state<CursorPageMeta>(emptyCursorMeta(80));
   let loading = $state(false);
+  let loadingOlder = $state(false);
   let busy = $state(false);
+  let feedEl: HTMLDivElement | undefined = $state();
   let prevCrewId = '';
   let prevStatus = '';
 
   const liveCrew = $derived(app.crews.find((c) => c.id === crewId) ?? crewDetail);
+  const liveActivity = $derived(app.crewActivity[crewId]);
 
   async function loadCrew() {
     if (!crewId) return;
     loading = true;
     try {
-      const res = await apiFetch<{ crew: CrewSession; messages: ConversationEvent[] }>(
-        `/api/v1/crews/${encodeURIComponent(crewId)}/messages`
+      const res = await apiFetch<{ crew: CrewSession; messages: ConversationEvent[]; page?: CursorPageMeta }>(
+        `/api/v1/crews/${encodeURIComponent(crewId)}/messages${buildCursorQuery({ limit: 80 })}`
       );
       crewDetail = res.crew;
       messages = res.messages ?? [];
+      page = res.page ?? { total: messages.length, limit: 80, has_more: false };
     } catch {
       crewDetail = app.crews.find((c) => c.id === crewId) ?? null;
     } finally {
       loading = false;
+    }
+  }
+
+  async function loadOlderMessages() {
+    if (loadingOlder || !page.has_more || !crewId || !page.next_before_seq) return;
+    const prevHeight = feedEl?.scrollHeight ?? 0;
+    const prevTop = feedEl?.scrollTop ?? 0;
+    loadingOlder = true;
+    try {
+      const res = await apiFetch<{ crew: CrewSession; messages: ConversationEvent[]; page?: CursorPageMeta }>(
+        `/api/v1/crews/${encodeURIComponent(crewId)}/messages${buildCursorQuery({
+          limit: 80,
+          beforeSeq: page.next_before_seq,
+        })}`
+      );
+      messages = prependUniqueByKey(res.messages ?? [], messages, (m) => m.id);
+      page = res.page ?? { ...page, has_more: false, next_before_seq: undefined };
+      await tick();
+      if (feedEl) {
+        feedEl.scrollTop = prevTop + (feedEl.scrollHeight - prevHeight);
+      }
+    } catch {
+      // ignore transient error
+    } finally {
+      loadingOlder = false;
     }
   }
 
@@ -100,6 +137,9 @@
       {#if liveCrew?.skill_name}
         <span class="pill pill-main">skill: {liveCrew.skill_name}</span>
       {/if}
+      {#if liveCrew?.status === 'active' && liveActivity?.detail}
+        <span class="pill pill-guarded">{liveActivity.detail}</span>
+      {/if}
     </div>
     <div class="crew-btns">
       <button class="btn btn-sm" onclick={loadCrew} disabled={loading}>Refresh</button>
@@ -120,10 +160,23 @@
     </div>
   {/if}
 
-  <div class="crew-feed pane-scroll">
+  <div class="crew-feed pane-scroll" bind:this={feedEl}>
+    <PaginationBar
+      direction="older"
+      itemLabel="messages"
+      loaded={messages.length}
+      total={page.total}
+      hasMore={page.has_more}
+      loading={loadingOlder}
+      onload={loadOlderMessages}
+    />
     {#if messages.length === 0 && !liveStream?.content && !liveStream?.reasoning}
       <div class="empty-state">
-        {loading ? 'Loading Crew transcript…' : 'Crew session initialized; awaiting output…'}
+        {loading
+          ? 'Loading Crew transcript…'
+          : liveActivity?.detail
+            ? liveActivity.detail
+            : 'Crew session active…'}
       </div>
     {/if}
 
@@ -197,8 +250,8 @@
     margin: 0 12px;
     padding: 6px 10px;
     border-radius: var(--radius-sm);
-    background: rgba(250, 179, 135, 0.1);
-    border: 1px solid rgba(250, 179, 135, 0.35);
+    background: var(--accent-soft);
+    border: 1px solid var(--border-subtle);
     display: flex;
     align-items: center;
     gap: 8px;
@@ -206,8 +259,8 @@
     flex-wrap: wrap;
   }
   .muted {
-    color: var(--muted);
-    font-size: 11px;
+    color: var(--text-muted);
+    font-size: 12px;
   }
   .crew-feed {
     flex: 1;
@@ -235,7 +288,7 @@
   .cmsg-role {
     display: flex;
     justify-content: space-between;
-    font-size: 11px;
+    font-size: 12px;
     text-transform: uppercase;
     color: var(--crew);
     margin-bottom: 4px;

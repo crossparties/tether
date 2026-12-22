@@ -767,13 +767,6 @@ func (h *Handler) handlePostToolUse(input HookInput) HookOutput {
 		h.engine.AddContext(agent, "file_modified", filePath)
 	}
 
-	// Log tool usage
-	entry := fmt.Sprintf("tool:%s", toolName)
-	if filePath != "" {
-		entry += fmt.Sprintf(" file:%s", filePath)
-	}
-	h.engine.AddContext(agent, "tool_use", entry)
-
 	return HookOutput{}
 }
 

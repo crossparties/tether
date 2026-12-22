@@ -37,7 +37,7 @@ type Report struct {
 // both structured checks and CLI-formatted text.
 func Run(workspace string, fix bool, version string) Report {
 	if strings.TrimSpace(version) == "" {
-		version = "0.3.0"
+		version = core.AppVersion
 	}
 	rep := Report{
 		Workspace: workspace,
@@ -126,6 +126,8 @@ func Run(workspace string, fix bool, version string) Report {
 				add("storage", "fail", ui.Error("✖"), "session.db:", fmt.Sprintf("read-only check failed (%v)", qerr))
 			} else if userVer < core.SchemaVersion {
 				add("storage", "warn", ui.Warn("▲"), "session.db:", fmt.Sprintf("Schema v%d < v%d (run 'tether doctor --fix' to upgrade)", userVer, core.SchemaVersion))
+			} else if userVer > core.SchemaVersion {
+				add("storage", "warn", ui.Warn("▲"), "session.db:", fmt.Sprintf("Schema v%d > v%d (database created by newer Tether version; upgrade binary)", userVer, core.SchemaVersion))
 			} else {
 				add("storage", "pass", ui.Success("✔"), "session.db:", fmt.Sprintf("accessible (?mode=ro, Schema v%d)", userVer))
 			}

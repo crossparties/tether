@@ -59,7 +59,7 @@
           Main Chat
         </button>
 
-        {#if app.threads.length > 1}
+        {#if app.threads.length > 1 || app.threadsPage.has_more}
           <select
             class="select thread-sel"
             value={app.activeThreadId}
@@ -74,6 +74,20 @@
               <option value={th.id}>{th.title || th.id.slice(0, 8)}</option>
             {/each}
           </select>
+          {#if app.threadsPage.has_more}
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={app.threadsLoadingMore}
+              aria-busy={app.threadsLoadingMore}
+              title={`Load more threads (${app.threads.length} of ${app.threadsPage.total} loaded)`}
+              onclick={() => app.loadMoreThreads()}
+            >
+              {app.threadsLoadingMore
+                ? 'Loading…'
+                : `+${Math.max(1, app.threadsPage.total - app.threads.length)} threads`}
+            </button>
+          {/if}
         {/if}
 
         {#if newThreadMode}
@@ -124,12 +138,29 @@
       </div>
 
       <div class="subbar-right">
-        <button type="button" class="btn btn-sm" onclick={() => app.compactNow()}>Compact</button>
+        <div class="proc-seg" role="group" aria-label="Process visibility">
+          {#each [
+            { id: 'clean', label: 'Clean', title: 'Hide background tool steps and system notices' },
+            { id: 'compact', label: 'Compact', title: 'Collapse tool steps into summary cards' },
+            { id: 'detailed', label: 'Detailed', title: 'Expand tool steps and turn context metadata' },
+          ] as opt (opt.id)}
+            <button
+              type="button"
+              class="proc-btn"
+              class:active={app.processDisplayMode === opt.id}
+              aria-pressed={app.processDisplayMode === opt.id}
+              title={opt.title}
+              onclick={() => app.setProcessDisplayMode(opt.id as 'clean' | 'compact' | 'detailed')}
+            >
+              {opt.label}
+            </button>
+          {/each}
+        </div>
         <button type="button" class="btn btn-sm btn-warn" onclick={() => (app.btwOpen = !app.btwOpen)}>/btw</button>
       </div>
     </div>
 
-    {#if app.crews.length > 1 && app.chatSubTab !== 'main'}
+    {#if (app.crews.length > 1 || app.crewsPage.has_more) && app.chatSubTab !== 'main'}
       <div class="crew-switcher">
         {#each app.crews as c (c.id)}
           <button
@@ -141,6 +172,16 @@
             {c.name} ({c.status})
           </button>
         {/each}
+        {#if app.crewsPage.has_more}
+          <button
+            type="button"
+            class="btn btn-sm"
+            disabled={app.crewsLoadingMore}
+            onclick={() => app.loadMoreCrews()}
+          >
+            {app.crewsLoadingMore ? 'Loading…' : `Load more (+${Math.max(1, app.crewsPage.total - app.crews.length)})`}
+          </button>
+        {/if}
       </div>
     {/if}
 
@@ -185,6 +226,7 @@
 
 <style>
   .ws-split {
+    position: relative;
     display: flex;
     height: 100%;
     min-height: 0;
@@ -243,6 +285,18 @@
     }
   }
 
+  @media (max-width: 768px) {
+    .workbench-pane {
+      position: absolute;
+      inset: 0;
+      z-index: 45;
+      width: 100%;
+      flex: none;
+      background: var(--bg-panel);
+      border-top: 1px solid var(--border-subtle);
+    }
+  }
+
   .chat-col {
     width: 100%;
     display: flex;
@@ -259,9 +313,9 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     flex-wrap: wrap;
-    padding: 6px 12px;
+    padding: 4px 12px;
     background: var(--bg-panel);
     border-bottom: 1px solid var(--border-subtle);
   }
@@ -273,6 +327,39 @@
     align-items: center;
     gap: 6px;
     flex-wrap: wrap;
+  }
+
+  .proc-seg {
+    display: inline-flex;
+    align-items: center;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: var(--bg-base);
+    padding: 2px;
+    gap: 2px;
+  }
+
+  .proc-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-subtle);
+    font-size: 11px;
+    font-weight: 500;
+    padding: 3px 7px;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .proc-btn:hover {
+    color: var(--text);
+    background: var(--bg-elevated);
+  }
+
+  .proc-btn.active {
+    background: var(--bg-elevated);
+    color: var(--text);
+    font-weight: 600;
   }
 
   .thread-sel {

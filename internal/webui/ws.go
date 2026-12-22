@@ -326,7 +326,11 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	eng, _ := s.activeState()
+	slot, ok := s.slotForRequest(w, r)
+	if !ok {
+		return
+	}
+	eng, _ := slot.activeState()
 	workspace := "."
 	if eng != nil && eng.Workspace != "" {
 		workspace = eng.Workspace
@@ -342,9 +346,9 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 		_ = pty.Close()
 		_ = ws.Close(1000, "terminal closed")
 	}
-	termID := s.registerTerminalCleanup(cleanup)
+	termID := slot.registerTerminalCleanup(cleanup)
 	defer func() {
-		s.unregisterTerminalCleanup(termID)
+		slot.unregisterTerminalCleanup(termID)
 		cleanup()
 	}()
 

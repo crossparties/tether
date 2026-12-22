@@ -1,10 +1,12 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { renderMarkdown } from '../../lib/markdown';
   import { app } from '../../lib/store.svelte';
-  import { groupTimelineEntries } from '../../lib/timeline';
-  import ClarificationCard from '../ClarificationCard.svelte';
+  import { countHiddenProcessEntries, groupTimelineEntries } from '../../lib/timeline';
   import Icon from '../Icon.svelte';
   import QuickSetupCard from '../QuickSetupCard.svelte';
+  import PaginationBar from '../ui/PaginationBar.svelte';
+  import MessageRenderer from './MessageRenderer.svelte';
 
   let {
     hasProviderReady,
@@ -18,8 +20,30 @@
 
   let feedEl: HTMLDivElement | undefined = $state();
   let stickyBottom = $state(true);
+  let loadingOlderScrollLock = false;
+  let copiedMsgId = $state<string | null>(null);
 
-  const displayTimeline = $derived.by(() => groupTimelineEntries(app.timeline));
+  const displayTimeline = $derived.by(() => groupTimelineEntries(app.timeline, app.processDisplayMode));
+  const hiddenProcessCount = $derived(
+    app.processDisplayMode === 'clean'
+      ? Math.max(countHiddenProcessEntries(app.timeline), app.hiddenProcessCount)
+      : 0
+  );
+  const persistedCount = $derived(
+    app.timeline.filter((m) => typeof m.seq === 'number' && m.seq > 0).length
+  );
+
+  async function copyMessage(id: string, text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      copiedMsgId = id;
+      setTimeout(() => {
+        if (copiedMsgId === id) copiedMsgId = null;
+      }, 1500);
+    } catch {
+      // Clipboard unavailable
+    }
+  }
   const streamSignature = $derived.by(() => {
     const last = app.timeline[app.timeline.length - 1];
     return `${app.timeline.length}:${last?.content?.length ?? 0}:${last?.reasoning?.length ?? 0}`;
@@ -30,11 +54,31 @@
     stickyBottom = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 64;
   }
 
+  async function handleLoadOlder() {
+    if (!feedEl) {
+      await app.loadOlderThreadEvents();
+      return;
+    }
+    const prevHeight = feedEl.scrollHeight;
+    const prevTop = feedEl.scrollTop;
+    loadingOlderScrollLock = true;
+    stickyBottom = false;
+    try {
+      await app.loadOlderThreadEvents();
+      await tick();
+      if (feedEl) {
+        feedEl.scrollTop = prevTop + (feedEl.scrollHeight - prevHeight);
+      }
+    } finally {
+      loadingOlderScrollLock = false;
+    }
+  }
+
   $effect(() => {
     streamSignature;
-    if (feedEl && stickyBottom) {
+    if (feedEl && stickyBottom && !loadingOlderScrollLock) {
       queueMicrotask(() => {
-        if (feedEl && stickyBottom) feedEl.scrollTop = feedEl.scrollHeight;
+        if (feedEl && stickyBottom && !loadingOlderScrollLock) feedEl.scrollTop = feedEl.scrollHeight;
       });
     }
   });
@@ -105,21 +149,49 @@
         </div>
       </div>
     {:else}
+      <PaginationBar
+        direction="older"
+        itemLabel="messages"
+        loaded={persistedCount}
+        total={app.timelinePage.total}
+        hasMore={app.timelinePage.has_more}
+        loading={app.timelineLoadingOlder}
+        onload={handleLoadOlder}
+      />
+      {#if hiddenProcessCount > 0}
+        <div class="clean-banner" role="status">
+          <span class="muted">{hiddenProcessCount} background process step(s) hidden in Clean view.</span>
+          <button type="button" class="btn-link" onclick={() => app.setProcessDisplayMode('compact')}>
+            Show Compact
+          </button>
+        </div>
+      {/if}
       {#each displayTimeline as entry (entry.kind === 'tool-group' ? entry.id : entry.item.id)}
         {#if entry.kind === 'tool-group'}
-          <details class="tool-group">
+          {@const namesPreview =
+            entry.toolNames.length > 0
+              ? ` · ${entry.toolNames.slice(0, 3).join(', ')}${entry.toolNames.length > 3 ? ` +${entry.toolNames.length - 3}` : ''}`
+              : ''}
+          <details class="tool-group" open={app.processDisplayMode === 'detailed'}>
             <summary class="tool-sum">
               <Icon name="terminal" size={13} />
               <span>
                 {entry.items.length === 1
-                  ? `Tool result (${entry.items[0].toolCallId || '1 step'})`
-                  : `Ran ${entry.items.length} tool steps`}
+                  ? `Ran 1 tool step${namesPreview || (entry.items[0].toolCallId ? ` (${entry.items[0].toolCallId})` : '')}`
+                  : `Ran ${entry.items.length} tool steps${namesPreview}`}
               </span>
             </summary>
             <div class="tg-list">
               {#each entry.items as titem (titem.id)}
+                {@const resolvedToolName =
+                  titem.toolName || (titem.toolCallId && entry.toolNameByCallId[titem.toolCallId]) || titem.toolCallId || 'tool'}
                 <div class="tg-item">
-                  <div class="mono tg-id">{titem.toolCallId || 'tool'}</div>
+                  <div class="mono tg-id">
+                    <span>{resolvedToolName}</span>
+                    {#if titem.targetPath}
+                      <span class="tg-path"> · {titem.targetPath}</span>
+                    {/if}
+                  </div>
                   <pre class="tool-pre mono">{titem.content}</pre>
                 </div>
               {/each}
@@ -127,26 +199,85 @@
           </details>
         {:else}
           {@const item = entry.item}
-          {#if item.kind === 'notice' || item.kind === 'condensation'}
+          {#if item.kind === 'condensation'}
+            <details class="condense-card">
+              <summary class="condense-sum">
+                <span class="condense-chev" aria-hidden="true">
+                  <Icon name="chevron-right" size={13} />
+                </span>
+                <span class="condense-label">{item.noticeKind || 'Context compacted'}</span>
+                {#if item.content}
+                  <span class="condense-toggle-open">Show summary</span>
+                  <span class="condense-toggle-close">Hide summary</span>
+                {/if}
+              </summary>
+              {#if item.content}
+                <div class="condense-body md-body">{@html renderMarkdown(item.content)}</div>
+              {/if}
+            </details>
+          {:else if item.kind === 'notice'}
             <div class="divider-badge">
-              <span
-                class="pill"
-                class:pill-main={item.kind === 'condensation'}
-                class:pill-guarded={item.kind === 'notice'}
-              >
+              <span class="pill pill-guarded">
                 {item.noticeKind}
               </span>
               {#if item.content}
                 <span class="div-text">{item.content}</span>
               {/if}
             </div>
+          {:else if item.kind === 'paused'}
+            <div class="msg card msg-paused" role="status">
+              <div class="paused-head">
+                <span class="pill pill-guarded">Paused</span>
+                {#if item.pauseMeta?.tool}
+                  <code class="mono paused-tool">{item.pauseMeta.tool}</code>
+                {/if}
+                {#if item.pauseMeta?.repeat}
+                  <span class="muted num">{item.pauseMeta.repeat}×</span>
+                {/if}
+              </div>
+              <div class="paused-body">{item.content}</div>
+              {#if item.pauseMeta?.hint}
+                <div class="paused-hint">{item.pauseMeta.hint}</div>
+              {/if}
+              <div class="err-acts">
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  disabled={app.turnActive}
+                  onclick={() => app.sendChat('continue')}
+                >
+                  Continue
+                </button>
+              </div>
+            </div>
           {:else if item.kind === 'error'}
-            <div class="msg card msg-err">
-              <strong>Error:</strong> {item.content}
+            {@const lastUser = [...app.timeline].reverse().find((m) => m.kind === 'user')?.content ?? ''}
+            <div class="msg card msg-err" role="alert">
+              <div class="err-body"><strong>Error:</strong> {item.content}</div>
+              <div class="err-acts">
+                {#if lastUser}
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    disabled={app.turnActive}
+                    onclick={() => app.sendChat(lastUser)}
+                  >
+                    Retry
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  disabled={app.turnActive}
+                  onclick={() => app.sendChat('continue')}
+                >
+                  Continue
+                </button>
+              </div>
             </div>
           {:else}
             <div class="msg" class:user={item.kind === 'user'} class:assistant={item.kind === 'assistant'}>
-              <div class="msg-head">
+              <div class="msg-head" class:user-head={item.kind === 'user'}>
                 <span
                   class="pill"
                   class:pill-main={item.kind === 'user'}
@@ -154,20 +285,41 @@
                 >
                   {item.kind === 'user' ? 'You' : 'Tether'}
                 </span>
+                {#if item.kind === 'assistant' && item.model}
+                  <span class="pill pill-muted mono msg-model">{item.model}</span>
+                {/if}
                 {#if item.streaming}
-                  <span class="pill pill-rw">Working…</span>
+                  <span class="pill pill-rw">{app.turnActivity?.detail || 'Thinking…'}</span>
+                {/if}
+                {#if item.kind === 'assistant' && !item.streaming && item.content.trim()}
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-ghost msg-copy"
+                    aria-label="Copy response"
+                    onclick={() => copyMessage(item.id, item.content)}
+                  >
+                    <Icon name={copiedMsgId === item.id ? 'check' : 'copy'} size={12} />
+                    <span>{copiedMsgId === item.id ? 'Copied' : 'Copy'}</span>
+                  </button>
                 {/if}
               </div>
 
-              {#if item.reasoning}
-                <details class="thought" open={item.streaming}>
-                  <summary>Thinking process</summary>
-                  <div class="thought-body">{item.reasoning}</div>
-                </details>
-              {/if}
-
-              {#if item.content}
-                <div class="md-body">{@html renderMarkdown(item.content)}</div>
+              {#if item.kind === 'user'}
+                {#if item.content}
+                  <div class="md-body user-body">{@html renderMarkdown(item.content)}</div>
+                {/if}
+                {#if app.processDisplayMode === 'detailed' && item.contextInjections && item.contextInjections.length > 0}
+                  <details class="ctx-inj">
+                    <summary>Turn context ({item.contextInjections.length})</summary>
+                    <ul>
+                      {#each item.contextInjections as line, ci (ci)}
+                        <li>{line}</li>
+                      {/each}
+                    </ul>
+                  </details>
+                {/if}
+              {:else}
+                <MessageRenderer {item} processMode={app.processDisplayMode} />
               {/if}
 
               {#if !entry.hideToolBadges && item.toolCalls && item.toolCalls.length > 0}
@@ -176,10 +328,6 @@
                     <code class="pill pill-muted mono">{tc.function.name}</code>
                   {/each}
                 </div>
-              {/if}
-
-              {#if item.clarifications && item.clarifications.length > 0}
-                <ClarificationCard questions={item.clarifications} />
               {/if}
             </div>
           {/if}
@@ -267,20 +415,121 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
+    min-width: 0;
   }
 
   .msg.user {
-    border-left: 3px solid var(--accent);
+    align-self: flex-end;
+    width: fit-content;
+    max-width: min(78%, 620px);
+    min-width: 140px;
+    border-left: 1px solid var(--border-subtle);
+    border-right: 3px solid var(--accent);
     background: var(--bg-elevated);
   }
 
   .msg.assistant {
+    align-self: flex-start;
+    width: 100%;
+    max-width: 96%;
     border-left: 3px solid var(--crew);
+  }
+
+  .user-head {
+    justify-content: flex-end;
+  }
+
+  .user-body {
+    text-align: left;
+  }
+
+  .msg-model {
+    font-size: 11px;
+  }
+
+  .msg-copy {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    font-size: 11px;
+  }
+
+  .clean-banner {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    font-size: 11.5px;
+    padding: 4px 8px;
+  }
+
+  .ctx-inj {
+    font-size: 11.5px;
+    color: var(--text-subtle);
+    border-top: 1px solid var(--border-subtle);
+    padding-top: 4px;
+  }
+
+  .ctx-inj ul {
+    margin: 4px 0 0;
+    padding-left: 16px;
+  }
+
+  @media (max-width: 640px) {
+    .msg.user {
+      max-width: 90%;
+    }
+    .msg.assistant {
+      max-width: 100%;
+    }
   }
 
   .msg-err {
     border-color: var(--danger);
     color: var(--danger);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .msg-paused {
+    border-color: var(--guarded);
+    border-left: 3px solid var(--guarded);
+    background: var(--bg-elevated);
+    color: var(--text);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .paused-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .paused-tool {
+    font-size: 12px;
+    color: var(--text);
+  }
+
+  .paused-body {
+    font-size: 13px;
+    color: var(--text);
+  }
+
+  .paused-hint {
+    font-size: 12px;
+    color: var(--text-subtle);
+  }
+
+  .err-acts {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
   }
 
   .msg-head {
@@ -290,6 +539,9 @@
   }
 
   .tool-group {
+    align-self: flex-start;
+    width: 100%;
+    max-width: 96%;
     background: var(--bg-panel);
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-sm);
@@ -321,6 +573,14 @@
     font-size: 12px;
     color: var(--text-muted);
     margin-bottom: 4px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px;
+  }
+
+  .tg-path {
+    color: var(--subtext);
+    word-break: break-all;
   }
 
   .tool-pre {
@@ -332,24 +592,80 @@
     color: var(--text-subtle);
   }
 
-  .thought {
-    font-size: 12px;
-    color: var(--text-subtle);
-  }
-
-  .thought-body {
-    margin-top: 4px;
-    padding: 6px 8px;
-    background: var(--bg-panel);
-    border-radius: var(--radius-sm);
-    white-space: pre-wrap;
-    font-size: 12px;
-  }
-
   .tc-row {
     display: flex;
     flex-wrap: wrap;
     gap: 5px;
+  }
+
+  .condense-card {
+    padding: 4px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-panel);
+    border: 1px solid var(--border-subtle);
+    font-size: 12px;
+    color: var(--text-subtle);
+  }
+
+  .condense-sum {
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    list-style: none;
+    border-radius: 4px;
+    padding: 2px 0;
+  }
+
+  .condense-sum:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .condense-sum::-webkit-details-marker {
+    display: none;
+  }
+
+  .condense-chev {
+    display: inline-flex;
+    align-items: center;
+    color: var(--text-muted);
+    transition: transform var(--transition-fast);
+  }
+
+  .condense-card[open] .condense-chev {
+    transform: rotate(90deg);
+  }
+
+  .condense-label {
+    color: var(--text-subtle);
+    font-weight: 500;
+  }
+
+  .condense-toggle-open,
+  .condense-toggle-close {
+    margin-left: auto;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .condense-toggle-close,
+  .condense-card[open] .condense-toggle-open {
+    display: none;
+  }
+
+  .condense-card[open] .condense-toggle-close {
+    display: inline;
+  }
+
+  .condense-body {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle);
+    max-height: 280px;
+    overflow-y: auto;
+    font-size: 12.5px;
+    color: var(--text);
   }
 
   .divider-badge {

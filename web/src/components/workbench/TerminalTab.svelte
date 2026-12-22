@@ -3,6 +3,7 @@
   import { Terminal } from '@xterm/xterm';
   import { FitAddon } from '@xterm/addon-fit';
   import '@xterm/xterm/css/xterm.css';
+  import { withWorkspaceQuery } from '../../lib/api';
   import { app } from '../../lib/store.svelte';
 
   let host: HTMLDivElement | undefined = $state();
@@ -58,7 +59,8 @@
     }
     status = 'connecting';
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const sock = new WebSocket(`${proto}//${window.location.host}/api/v1/terminal/ws`);
+    const wsUrl = withWorkspaceQuery(`${proto}//${window.location.host}/api/v1/terminal/ws`, app.workspaceId);
+    const sock = new WebSocket(wsUrl);
     sock.binaryType = 'arraybuffer';
     ws = sock;
 

@@ -1,11 +1,19 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { apiFetch } from '../../lib/api';
+  import {
+    buildOffsetQuery,
+    emptyOffsetMeta,
+    mergeUniqueByKey,
+    refreshWindowLimit,
+    type OffsetPageMeta,
+  } from '../../lib/pagination';
   import { app } from '../../lib/store.svelte';
   import type { DecisionItem, PatternItem } from '../../lib/types';
   import CodeEditor from '../CodeEditor.svelte';
   import Icon from '../Icon.svelte';
   import EmptyState from '../ui/EmptyState.svelte';
+  import PaginationBar from '../ui/PaginationBar.svelte';
   import SegmentedTabs from '../ui/SegmentedTabs.svelte';
 
   type SubSection = 'plan' | 'tasks' | 'decisions';
@@ -25,7 +33,11 @@
 
   // --- Decisions & Conventions (/api/v1/memory) ---
   let decisions = $state<DecisionItem[]>([]);
+  let decisionsPage = $state<OffsetPageMeta>(emptyOffsetMeta(30));
+  let decisionsLoadingMore = $state(false);
   let patterns = $state<PatternItem[]>([]);
+  let patternsPage = $state<OffsetPageMeta>(emptyOffsetMeta(30));
+  let patternsLoadingMore = $state(false);
   let showAddDecision = $state(false);
   let memKind = $state<'decision' | 'pattern'>('decision');
   let decTopic = $state('architecture');
@@ -50,12 +62,71 @@
   });
 
   async function loadMemory() {
-    const res = await apiFetch<{ decisions: DecisionItem[]; patterns: PatternItem[] }>('/api/v1/memory').catch(
-      () => null
-    );
+    const decLimit = refreshWindowLimit(decisions.length, 30, 200);
+    const patLimit = refreshWindowLimit(patterns.length, 30, 200);
+    const qs = buildOffsetQuery({
+      extra: {
+        decisions_limit: decLimit,
+        patterns_limit: patLimit,
+      },
+    });
+    const res = await apiFetch<{
+      decisions: DecisionItem[];
+      decisions_page?: OffsetPageMeta;
+      patterns: PatternItem[];
+      patterns_page?: OffsetPageMeta;
+    }>(`/api/v1/memory${qs}`).catch(() => null);
     if (res) {
       decisions = res.decisions ?? [];
+      decisionsPage = res.decisions_page ?? { total: decisions.length, limit: decLimit, offset: 0, has_more: false };
       patterns = res.patterns ?? [];
+      patternsPage = res.patterns_page ?? { total: patterns.length, limit: patLimit, offset: 0, has_more: false };
+    }
+  }
+
+  async function loadMoreDecisions() {
+    if (decisionsLoadingMore || !decisionsPage.has_more) return;
+    decisionsLoadingMore = true;
+    try {
+      const offset = decisions.length;
+      const qs = buildOffsetQuery({
+        limit: 30,
+        offset,
+        prefix: 'decisions',
+        extra: { kind: 'decisions' },
+      });
+      const res = await apiFetch<{ decisions: DecisionItem[]; decisions_page?: OffsetPageMeta }>(
+        `/api/v1/memory${qs}`
+      ).catch(() => null);
+      if (res) {
+        decisions = mergeUniqueByKey(decisions, res.decisions ?? [], (d) => d.id);
+        decisionsPage = res.decisions_page ?? { total: decisions.length, limit: 30, offset, has_more: false };
+      }
+    } finally {
+      decisionsLoadingMore = false;
+    }
+  }
+
+  async function loadMorePatterns() {
+    if (patternsLoadingMore || !patternsPage.has_more) return;
+    patternsLoadingMore = true;
+    try {
+      const offset = patterns.length;
+      const qs = buildOffsetQuery({
+        limit: 30,
+        offset,
+        prefix: 'patterns',
+        extra: { kind: 'patterns' },
+      });
+      const res = await apiFetch<{ patterns: PatternItem[]; patterns_page?: OffsetPageMeta }>(
+        `/api/v1/memory${qs}`
+      ).catch(() => null);
+      if (res) {
+        patterns = mergeUniqueByKey(patterns, res.patterns ?? [], (p) => p.id);
+        patternsPage = res.patterns_page ?? { total: patterns.length, limit: 30, offset, has_more: false };
+      }
+    } finally {
+      patternsLoadingMore = false;
     }
   }
 
@@ -157,13 +228,21 @@
     return app.todos.filter((t) => t.Status !== 'completed');
   });
 
-  const pendingCount = $derived(app.todos.filter((t) => t.Status !== 'completed').length);
-  const doneCount = $derived(app.todos.filter((t) => t.Status === 'completed').length);
+  const pendingCount = $derived(
+    app.todosPendingTotal || app.todos.filter((t) => t.Status !== 'completed').length
+  );
+  const doneCount = $derived(
+    app.todosCompletedTotal || app.todos.filter((t) => t.Status === 'completed').length
+  );
 
   const sectionTabs = $derived([
     { id: 'plan', label: 'Plan' },
     { id: 'tasks', label: 'Tasks', badge: pendingCount },
-    { id: 'decisions', label: 'Decisions', badge: decisions.length + patterns.length },
+    {
+      id: 'decisions',
+      label: 'Decisions',
+      badge: (decisionsPage.total || decisions.length) + (patternsPage.total || patterns.length),
+    },
   ]);
 </script>
 
@@ -264,6 +343,14 @@
             {/if}
           </div>
         {/each}
+        <PaginationBar
+          itemLabel="tasks"
+          loaded={app.todos.length}
+          total={app.todosPage.total}
+          hasMore={app.todosPage.has_more}
+          loading={app.todosLoadingMore}
+          onload={() => app.loadMoreTodos()}
+        />
       {/if}
     </div>
   {:else}
@@ -335,6 +422,14 @@
             {/if}
           </div>
         {/each}
+        <PaginationBar
+          itemLabel="decisions"
+          loaded={decisions.length}
+          total={decisionsPage.total}
+          hasMore={decisionsPage.has_more}
+          loading={decisionsLoadingMore}
+          onload={loadMoreDecisions}
+        />
 
         {#each patterns as p (p.id)}
           <div class="card mem-item">
@@ -352,6 +447,14 @@
             <div class="mem-title">{p.description}</div>
           </div>
         {/each}
+        <PaginationBar
+          itemLabel="conventions"
+          loaded={patterns.length}
+          total={patternsPage.total}
+          hasMore={patternsPage.has_more}
+          loading={patternsLoadingMore}
+          onload={loadMorePatterns}
+        />
       {/if}
     </div>
   {/if}

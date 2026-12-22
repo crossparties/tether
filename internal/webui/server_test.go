@@ -532,7 +532,7 @@ func TestSPAPlaceholderSetupBrowseSettingsAndUndoTurn(t *testing.T) {
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		s := string(body)
-		if resp.StatusCode != http.StatusOK || !strings.Contains(s, "Tether v0.3.0") || !strings.Contains(s, `id="app"`) {
+		if resp.StatusCode != http.StatusOK || !strings.Contains(s, "Tether v0.4.0") || !strings.Contains(s, `id="app"`) {
 			t.Fatalf("GET %s failed: status=%d body=%s", route, resp.StatusCode, s)
 		}
 	}
